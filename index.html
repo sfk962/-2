@@ -1,0 +1,932 @@
+"""
+Тверской автопарк — единый файл приложения.
+Запуск: pip install flask && python app.py
+Демо-админ: admin@tver-auto.local / Admin123!
+"""
+import hashlib
+import hmac
+import re
+import secrets
+import sqlite3
+import time
+from functools import wraps
+from pathlib import Path
+
+from flask import (
+    Flask, g, jsonify, render_template_string, request, session, Response
+)
+
+BASE_DIR = Path(__file__).parent
+DB_PATH = BASE_DIR / "site.db"
+
+app = Flask(__name__)
+app.config.update(
+    SECRET_KEY=secrets.token_hex(32),
+    SESSION_COOKIE_HTTPONLY=True,
+    SESSION_COOKIE_SAMESITE="Lax",
+    MAX_CONTENT_LENGTH=2 * 1024 * 1024,
+)
+
+# ==================== БД ====================
+def get_db():
+    if "db" not in g:
+        g.db = sqlite3.connect(DB_PATH)
+        g.db.row_factory = sqlite3.Row
+    return g.db
+
+@app.teardown_appcontext
+def close_db(exc):
+    db = g.pop("db", None)
+    if db is not None:
+        db.close()
+
+def init_db():
+    db = sqlite3.connect(DB_PATH)
+    db.executescript("""
+    CREATE TABLE IF NOT EXISTS users (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        email TEXT UNIQUE NOT NULL,
+        pass_hash TEXT NOT NULL,
+        role TEXT NOT NULL DEFAULT 'user',
+        created TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS favorites (
+        user_id INTEGER NOT NULL,
+        item_id TEXT NOT NULL,
+        PRIMARY KEY (user_id, item_id),
+        FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+    );
+    CREATE TABLE IF NOT EXISTS login_attempts (
+        email TEXT PRIMARY KEY,
+        count INTEGER NOT NULL DEFAULT 0,
+        until REAL NOT NULL DEFAULT 0
+    );
+    """)
+    row = db.execute("SELECT id FROM users WHERE email=?", ("admin@tver-auto.local",)).fetchone()
+    if not row:
+        db.execute(
+            "INSERT INTO users(email, pass_hash, role, created) VALUES(?,?,?,?)",
+            ("admin@tver-auto.local", hash_password("Admin123!"), "admin", "2026-01-01"),
+        )
+    db.commit()
+    db.close()
+
+# ==================== Пароли ====================
+def hash_password(p: str) -> str:
+    return hashlib.sha256(("tva_static_salt_v1" + p).encode("utf-8")).hexdigest()
+
+def check_password(p: str, h: str) -> bool:
+    return hmac.compare_digest(hash_password(p), h)
+
+# ==================== CSRF ====================
+def csrf_token() -> str:
+    if "csrf" not in session:
+        session["csrf"] = secrets.token_hex(24)
+    return session["csrf"]
+
+def check_csrf() -> bool:
+    sent = request.form.get("_csrf", "") or request.headers.get("X-CSRF-Token", "")
+    return bool(sent) and hmac.compare_digest(sent, session.get("csrf", ""))
+
+# ==================== Валидация ====================
+EMAIL_RE = re.compile(r"^[^\s@]+@[^\s@]+\.[A-Za-zА-Яа-яЁё]{2,}$")
+
+def valid_email(v: str) -> bool:
+    return bool(EMAIL_RE.match(v or ""))
+
+def password_problems(p: str):
+    probs = []
+    if len(p or "") < 8: probs.append("не менее 8 символов")
+    if not re.search(r"[a-zа-я]", p or ""): probs.append("строчная буква")
+    if not re.search(r"[A-ZА-ЯЁ]", p or ""): probs.append("заглавная буква")
+    if not re.search(r"[0-9]", p or ""): probs.append("цифра")
+    if not re.search(r"[^A-Za-zА-Яа-яЁё0-9]", p or ""): probs.append("спецсимвол")
+    return probs
+
+# ==================== Капча ====================
+def make_captcha():
+    a, b = secrets.randbelow(8) + 2, secrets.randbelow(8) + 1
+    session["captcha_hash"] = hashlib.sha256(str(a + b).encode()).hexdigest()
+    session["captcha_q"] = f"{a} + {b} = ?"
+    return session["captcha_q"]
+
+def check_captcha(value: str) -> bool:
+    if not value or not session.get("captcha_hash"):
+        return False
+    return hmac.compare_digest(
+        hashlib.sha256(value.strip().encode()).hexdigest(),
+        session["captcha_hash"],
+    )
+
+# ==================== Декораторы ====================
+def login_required(f):
+    @wraps(f)
+    def w(*a, **kw):
+        if not session.get("user_id"):
+            return jsonify({"error": "auth required"}), 401
+        return f(*a, **kw)
+    return w
+
+def admin_required(f):
+    @wraps(f)
+    def w(*a, **kw):
+        uid = session.get("user_id")
+        if not uid:
+            return jsonify({"error": "auth required"}), 401
+        row = get_db().execute("SELECT role FROM users WHERE id=?", (uid,)).fetchone()
+        if not row or row["role"] != "admin":
+            return jsonify({"error": "forbidden"}), 403
+        return f(*a, **kw)
+    return w
+
+# ==================== Заголовки безопасности ====================
+@app.after_request
+def security_headers(resp):
+    resp.headers["X-Content-Type-Options"] = "nosniff"
+    resp.headers["X-Frame-Options"] = "DENY"
+    resp.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+    resp.headers["Content-Security-Policy"] = (
+        "default-src 'self'; "
+        "img-src 'self' https://commons.wikimedia.org data:; "
+        "style-src 'self' 'unsafe-inline'; "
+        "script-src 'self' 'unsafe-inline'; "
+        "frame-ancestors 'none';"
+    )
+    resp.headers["Permissions-Policy"] = "geolocation=(), microphone=(), camera=()"
+    return resp
+
+# ==================== Данные ====================
+SEARCH_INDEX = [
+    {"id": "section:fleet", "title": "Автомобильный парк", "route": "fleet",
+     "desc": "Общее количество транспортных средств и основные категории.",
+     "keywords": "автопарк автомобили транспорт всего количество"},
+    {"id": "metric:cars", "title": "Легковые автомобили", "route": "fleet",
+     "desc": "Количество и доля легковых автомобилей.", "keywords": "легковые автомобили"},
+    {"id": "metric:trucks", "title": "Грузовые автомобили", "route": "fleet",
+     "desc": "Количество и доля грузовых автомобилей.", "keywords": "грузовые автомобили"},
+    {"id": "metric:buses", "title": "Автобусы", "route": "fleet",
+     "desc": "Количество автобусов в опубликованной статистике.", "keywords": "автобусы транспорт"},
+    {"id": "section:brands", "title": "Марки и модели", "route": "brands",
+     "desc": "Популярные марки и модели на вторичном рынке.",
+     "keywords": "марки модели LADA Renault Volkswagen Hyundai Ford"},
+    {"id": "section:age", "title": "Возраст автомобилей", "route": "age",
+     "desc": "Историческая оценка среднего возраста.", "keywords": "возраст лет"},
+    {"id": "section:municipalities", "title": "Муниципалитеты", "route": "municipalities",
+     "desc": "Автопарк городов и районов.", "keywords": "муниципалитеты города Тверь районы"},
+    {"id": "section:regions", "title": "Сравнение регионов", "route": "regions",
+     "desc": "Автомобили на 1000 жителей по регионам РФ.", "keywords": "регионы сравнение 417 Росстат"},
+    {"id": "section:dynamics", "title": "Динамика", "route": "dynamics",
+     "desc": "Исторические тренды автопарка.", "keywords": "динамика тренды годы"},
+    {"id": "section:parking", "title": "Парковки", "route": "parking",
+     "desc": "Парковочные пространства Твери.", "keywords": "парковки места Тверь карта"},
+    {"id": "section:sources", "title": "Источники", "route": "sources",
+     "desc": "Официальные источники и методология.", "keywords": "источники методология росстат"},
+]
+
+# ==================== Страницы ====================
+INDEX_TEMPLATE = r"""<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="X-Content-Type-Options" content="nosniff">
+<meta name="theme-color" content="#f5f7fa">
+<meta name="description" content="Тверской автопарк — статистика автомобильного парка Тверской области.">
+<title>Тверской автопарк</title>
+<style>
+:root{--bg:#f4f6f8;--surface:#fff;--ink:#17212b;--muted:#74808c;--line:#e5e9ee;--blue:#2868d7;--blue2:#edf3ff;--red:#c44343;--shadow:0 8px 30px rgba(27,43,60,.055);--radius:15px}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:14px/1.55 system-ui,-apple-system,"Segoe UI",sans-serif}
+button,input,select{font:inherit}button{cursor:pointer}a{color:inherit;text-decoration:none}
+.topbar{height:64px;background:#fff;border-bottom:1px solid var(--line);position:sticky;top:0;z-index:30}
+.topinner{max-width:1180px;height:100%;margin:auto;padding:0 20px;display:flex;align-items:center;gap:18px}
+.brand{font-weight:900;letter-spacing:-.5px}.brand span{color:var(--blue)}
+.nav{display:flex;gap:4px;flex:1;flex-wrap:wrap}
+.nav button{border:0;background:transparent;padding:8px 10px;border-radius:8px;font-size:12px;font-weight:600;color:#687582}
+.nav button.active,.nav button:hover{background:var(--blue2);color:var(--blue)}
+.btn{border:1px solid var(--line);background:#fff;border-radius:8px;padding:8px 12px;font-weight:700;font-size:12px}
+.btn.primary{background:var(--blue);border-color:var(--blue);color:#fff}
+.btn.danger{color:var(--red);border-color:#f0d6d6}
+.btn.small{padding:5px 8px;font-size:11px}
+.container{max-width:1120px;margin:auto;padding:0 20px}
+main{padding:24px 0 60px;min-height:70vh}
+.page{display:none}.page.active{display:block}
+h1{font-size:clamp(28px,4vw,44px);letter-spacing:-1.5px;margin:12px 0}
+h2{font-size:22px;margin:0 0 12px}
+.cards{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin:16px 0}
+.card,.panel{background:#fff;border:1px solid var(--line);border-radius:var(--radius);box-shadow:var(--shadow)}
+.card{padding:16px}.metric-label{font-size:11px;color:var(--muted)}.metric{font-size:26px;font-weight:800;margin:6px 0}
+.metric-note{font-size:10px;color:var(--muted)}
+.panel{padding:18px;margin-bottom:14px}.panel-title{font-weight:800;margin-bottom:10px}
+table{width:100%;border-collapse:collapse;font-size:12px}th,td{padding:10px;border-bottom:1px solid var(--line);text-align:left}
+th{font-size:10px;text-transform:uppercase;color:var(--muted)}
+.field{background:#fff;border:1px solid var(--line);border-radius:8px;padding:9px 10px;width:100%;min-height:36px;font-size:12px}
+.field-label{display:block;font-size:11px;font-weight:700;color:#52606d;margin-bottom:5px}
+.form-group{margin-bottom:12px}
+.alert{padding:9px 11px;border-radius:8px;font-size:11px;margin:8px 0;display:none}
+.alert.show{display:block}
+.alert.error{background:#fff1f1;color:#a83434}
+.alert.success{background:#effaf5;color:#167151}
+.captcha-box{border:1px dashed #bdc9d8;border-radius:8px;padding:10px;background:#f8fafc}
+.captcha-q{font-size:16px;font-weight:800;margin-bottom:6px}
+.auth-shell{max-width:460px;margin:20px auto}
+.auth-tabs{display:flex;gap:6px;background:#f1f4f7;border-radius:8px;padding:4px;margin-bottom:14px}
+.auth-tabs button{flex:1;border:0;background:transparent;border-radius:6px;padding:8px;font-size:12px;font-weight:700;color:#71808d}
+.auth-tabs button.active{background:#fff;color:var(--blue)}
+.toast{position:fixed;right:16px;bottom:16px;background:#18232d;color:#fff;padding:10px 14px;border-radius:8px;font-size:12px;opacity:0;transition:.2s;z-index:80}
+.toast.show{opacity:1}
+.result-list{display:grid;gap:8px;margin-top:12px}
+.result{display:flex;justify-content:space-between;gap:12px;border:1px solid var(--line);padding:10px;border-radius:8px}
+.model-row{display:grid;grid-template-columns:1fr auto;gap:10px;align-items:center;border:1px solid var(--line);padding:8px 10px;border-radius:8px;margin-bottom:6px}
+.pill{font-size:10px;font-weight:800;padding:4px 7px;border-radius:20px;background:var(--blue2);color:var(--blue)}
+.empty{padding:30px;text-align:center;color:var(--muted);font-size:12px}
+footer{background:#fff;border-top:1px solid var(--line);padding:18px 0;color:var(--muted);font-size:10px;text-align:center}
+@media(max-width:900px){.cards{grid-template-columns:repeat(2,1fr)}.nav{display:none}}
+@media(max-width:600px){.cards{grid-template-columns:1fr}}
+</style>
+</head>
+<body data-csrf="{{ csrf }}">
+
+<header class="topbar">
+ <div class="topinner">
+  <a class="brand" href="#home">ТВЕРСКОЙ <span>АВТОПАРК</span></a>
+  <nav class="nav" id="desktopNav">
+   <button data-route="home" class="active">Главная</button>
+   <button data-route="fleet">Автопарк</button>
+   <button data-route="brands">Марки</button>
+   <button data-route="age">Возраст</button>
+   <button data-route="regions">Регионы</button>
+   <button data-route="dynamics">Динамика</button>
+   <button data-route="search">Поиск</button>
+   <button data-route="favorites">Избранное</button>
+   <button data-route="account">Кабинет</button>
+   <button data-route="admin" id="adminNavBtn" hidden>Админка</button>
+  </nav>
+  <div style="display:flex;gap:8px;align-items:center">
+   <span class="pill" id="userChip">Гость</span>
+   <button class="btn small primary" id="accountBtn">Войти</button>
+   <button class="btn small danger" id="logoutBtn" hidden>Выйти</button>
+  </div>
+ </div>
+</header>
+
+<main class="container">
+
+<section class="page active" id="page-home">
+  <h1>Тверская область в цифрах</h1>
+  <div class="cards" id="homeMetrics"></div>
+  <div class="panel"><div class="panel-title">Наличие автомобилей по годам</div>
+    <table><thead><tr><th>Год</th><th>Всего</th><th>Легковые</th><th>Грузовые</th><th>Автобусы</th></tr></thead>
+    <tbody id="homeTable"></tbody></table>
+  </div>
+</section>
+
+<section class="page" id="page-fleet">
+  <h2>Автомобильный парк</h2>
+  <div class="cards" id="fleetMetrics"></div>
+</section>
+
+<section class="page" id="page-brands">
+  <h2>Марки и модели</h2>
+  <div class="panel"><div class="panel-title">Популярные марки</div><div id="brandsList"></div></div>
+  <div class="panel"><div class="panel-title">Популярные модели</div><div id="modelsList"></div></div>
+</section>
+
+<section class="page" id="page-age">
+  <h2>Возраст автомобилей</h2>
+  <div class="cards">
+    <div class="card"><div class="metric-label">Средний возраст</div><div class="metric">11,6 лет</div><div class="metric-note">2019</div></div>
+    <div class="card"><div class="metric-label">Типичное авто с пробегом</div><div class="metric">≈14 лет</div><div class="metric-note">2026</div></div>
+    <div class="card"><div class="metric-label">Пик автомобилизации</div><div class="metric">402 / 1000</div><div class="metric-note">2017</div></div>
+    <div class="card"><div class="metric-label">Рост за 20 лет</div><div class="metric">×3,5</div><div class="metric-note">2000→2022</div></div>
+  </div>
+</section>
+
+<section class="page" id="page-regions">
+  <h2>Сравнение регионов</h2>
+  <div class="cards">
+    <div class="card"><div class="metric-label">Тверская обл. (2024)</div><div class="metric">417</div></div>
+    <div class="card"><div class="metric-label">РФ (2021)</div><div class="metric">327,6</div></div>
+    <div class="card"><div class="metric-label">Место</div><div class="metric">14-е</div></div>
+    <div class="card"><div class="metric-label">Рост за год</div><div class="metric">+7</div></div>
+  </div>
+</section>
+
+<section class="page" id="page-dynamics">
+  <h2>Динамика</h2>
+  <div class="panel"><table><thead><tr><th>Год</th><th>Всего</th><th>Источник</th></tr></thead>
+  <tbody id="dynamicsTable"></tbody></table></div>
+</section>
+
+<section class="page" id="page-search">
+  <h2>Поиск</h2>
+  <div class="panel">
+    <form id="searchForm" method="post" action="/api/search">
+      <input type="hidden" name="_csrf" value="{{ csrf }}">
+      <label class="field-label" for="searchInput">Запрос</label>
+      <div style="display:flex;gap:8px">
+        <input class="field" id="searchInput" name="q" required>
+        <button class="btn primary" type="submit">Найти</button>
+      </div>
+    </form>
+    <div id="searchResults"></div>
+  </div>
+</section>
+
+<section class="page" id="page-favorites">
+  <h2>Избранное</h2>
+  <div class="panel"><div id="favoritesList"></div></div>
+</section>
+
+<section class="page" id="page-account">
+  <h2>Кабинет</h2>
+  <div id="accountContent"></div>
+</section>
+
+<section class="page" id="page-admin">
+  <h2>Панель администратора</h2>
+  <div class="panel"><div class="panel-title">Пользователи</div>
+    <table><thead><tr><th>Email</th><th>Роль</th><th>Дата</th><th></th></tr></thead>
+    <tbody id="usersTable"></tbody></table>
+  </div>
+</section>
+
+<section class="page" id="page-notfound">
+  <div class="panel" style="text-align:center;padding:40px">
+    <h2>404 — раздел не найден</h2>
+    <a class="btn primary" href="#home" data-route="home">На главную</a>
+  </div>
+</section>
+
+</main>
+
+<footer>ТВЕРСКОЙ АВТОПАРК · Flask + SQLite · Данные со ссылками на источники</footer>
+<div class="toast" id="toast"></div>
+
+<div id="authGate">
+  <div class="auth-shell panel">
+    <div class="auth-tabs">
+      <button type="button" class="active" id="gateTabLogin">Вход</button>
+      <button type="button" id="gateTabRegister">Регистрация</button>
+    </div>
+    <div class="alert" id="gateAlert"></div>
+
+    <form id="gateLoginForm" method="post" action="/api/login" novalidate>
+      <input type="hidden" name="_csrf" value="{{ csrf }}">
+      <div class="form-group">
+        <label class="field-label" for="gateLoginEmail">Email</label>
+        <input class="field" type="email" id="gateLoginEmail" name="email" required autocomplete="username">
+      </div>
+      <div class="form-group">
+        <label class="field-label" for="gateLoginPassword">Пароль</label>
+        <input class="field" type="password" id="gateLoginPassword" name="password" required autocomplete="current-password">
+      </div>
+      <div class="form-group">
+        <div class="captcha-box">
+          <label class="field-label">Капча</label>
+          <div class="captcha-q">{{ captcha }}</div>
+          <input class="field" name="captcha" required inputmode="numeric" placeholder="Ответ">
+        </div>
+      </div>
+      <button class="btn primary" type="submit">Войти</button>
+      <div class="metric-note" style="margin-top:8px">Демо: admin@tver-auto.local / Admin123!</div>
+    </form>
+
+    <form id="gateRegisterForm" method="post" action="/api/register" style="display:none" novalidate>
+      <input type="hidden" name="_csrf" value="{{ csrf }}">
+      <div class="form-group">
+        <label class="field-label" for="gateRegEmail">Email</label>
+        <input class="field" type="email" id="gateRegEmail" name="email" required autocomplete="email">
+      </div>
+      <div class="form-group">
+        <label class="field-label" for="gateRegPassword">Пароль</label>
+        <input class="field" type="password" id="gateRegPassword" name="password" required autocomplete="new-password">
+        <div class="metric-note">≥8 символов, строчная+заглавная, цифра, спецсимвол</div>
+      </div>
+      <div class="form-group">
+        <label class="field-label" for="gateRegPassword2">Повторите пароль</label>
+        <input class="field" type="password" id="gateRegPassword2" name="password2" required>
+      </div>
+      <div class="form-group">
+        <div class="captcha-box">
+          <label class="field-label">Капча</label>
+          <div class="captcha-q">{{ captcha }}</div>
+          <input class="field" name="captcha" required inputmode="numeric" placeholder="Ответ">
+        </div>
+      </div>
+      <button class="btn primary" type="submit">Создать аккаунт</button>
+    </form>
+  </div>
+</div>
+
+<script>
+"use strict";
+const DATA = {
+  years: [
+    { year: 2000, total: 252359, source: "ГИБДД" },
+    { year: 2005, total: 298088, source: "ГИБДД" },
+    { year: 2010, total: 386132, source: "ГИБДД" },
+    { year: 2014, total: 563222, source: "ГИБДД" },
+    { year: 2015, total: 580523, cars: 522644, trucks: 48875, buses: 9004, source: "Тверьстат" },
+    { year: 2020, total: 586423, cars: 530300, trucks: 47967, buses: 8156, source: "Тверьстат" },
+    { year: 2024, total: 585355, cars: 531176, trucks: 46552, buses: 7627, source: "Тверьстат" }
+  ]
+};
+const $ = s => document.querySelector(s);
+const $$ = s => Array.from(document.querySelectorAll(s));
+const esc = s => String(s).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const fmt = n => new Intl.NumberFormat("ru-RU").format(n);
+const csrf = document.body.dataset.csrf || "";
+
+let currentUser = null;
+let favorites = new Set();
+
+function toast(msg) {
+  const el = $("#toast");
+  el.textContent = msg;
+  el.classList.add("show");
+  clearTimeout(toast.t);
+  toast.t = setTimeout(() => el.classList.remove("show"), 2400);
+}
+
+async function api(path, opts = {}) {
+  const headers = { "X-CSRF-Token": csrf, "Accept": "application/json" };
+  if (opts.json) {
+    headers["Content-Type"] = "application/json";
+    opts.body = JSON.stringify(opts.json);
+    delete opts.json;
+  }
+  const res = await fetch(path, { credentials: "same-origin", headers, ...opts });
+  let data = null;
+  try { data = await res.json(); } catch (_) {}
+  if (!res.ok) throw new Error((data && data.error) || res.statusText);
+  return data;
+}
+
+function renderMetrics(target, year) {
+  const d = DATA.years.find(x => x.year === year) || DATA.years[DATA.years.length - 1];
+  const items = [
+    ["Автотранспорт — всего", d.total, "единиц"],
+    ["Легковые", d.cars || 0, ((d.cars || 0) / d.total * 100).toFixed(1) + "%"],
+    ["Грузовые", d.trucks || 0, ((d.trucks || 0) / d.total * 100).toFixed(1) + "%"],
+    ["Автобусы", d.buses || 0, ((d.buses || 0) / d.total * 100).toFixed(1) + "%"]
+  ];
+  target.innerHTML = items.map(x =>
+    `<div class="card"><div class="metric-label">${esc(x[0])}</div>
+     <div class="metric">${fmt(x[1])}</div><div class="metric-note">${esc(x[2])}</div></div>`).join("");
+}
+
+function renderTables() {
+  const rows = DATA.years.map(d => `<tr>
+    <td>${d.year}</td><td>${fmt(d.total)}</td>
+    <td>${d.cars ? fmt(d.cars) : "—"}</td>
+    <td>${d.trucks ? fmt(d.trucks) : "—"}</td>
+    <td>${d.buses ? fmt(d.buses) : "—"}</td></tr>`).join("");
+  const ht = $("#homeTable"); if (ht) ht.innerHTML = rows;
+  const dt = $("#dynamicsTable"); if (dt) dt.innerHTML = DATA.years.map(d =>
+    `<tr><td>${d.year}</td><td>${fmt(d.total)}</td><td>${esc(d.source)}</td></tr>`).join("");
+}
+
+function renderBrands() {
+  const bl = $("#brandsList");
+  if (bl) bl.innerHTML = ["LADA", "Renault", "Volkswagen", "Hyundai", "Ford"]
+    .map((n, i) => `<div class="model-row"><div><b>${i + 1}. ${esc(n)}</b></div><span class="pill">Топ</span></div>`).join("");
+  const ml = $("#modelsList");
+  if (ml) ml.innerHTML = ["Renault Logan", "Ford Focus", "LADA Granta", "LADA 2114", "Hyundai Solaris"]
+    .map(n => `<div class="model-row"><div><b>${esc(n)}</b></div><span class="pill">Топ</span></div>`).join("");
+}
+
+const ALLOWED = ["home","fleet","brands","age","regions","dynamics","search","favorites","account","admin","notfound"];
+
+function navigate(route) {
+  if (ALLOWED.indexOf(route) === -1) route = "notfound";
+  if ((route === "favorites" || route === "admin") && !currentUser) {
+    route = "account"; toast("Войдите, чтобы открыть раздел");
+  }
+  if (route === "admin" && (!currentUser || currentUser.role !== "admin")) {
+    route = "home"; toast("Доступ только для администратора");
+  }
+  $$(".page").forEach(p => p.classList.toggle("active", p.id === "page-" + route));
+  $$("[data-route]").forEach(b => b.classList.toggle("active", b.dataset.route === route));
+  if (location.hash !== "#" + route) history.pushState(null, "", "#" + route);
+  render(route);
+  window.scrollTo({ top: 0 });
+}
+
+function render(route) {
+  if (route === "home") { renderMetrics($("#homeMetrics"), 2024); renderTables(); }
+  if (route === "fleet") renderMetrics($("#fleetMetrics"), 2024);
+  if (route === "brands") renderBrands();
+  if (route === "dynamics") renderTables();
+  if (route === "favorites") renderFavorites();
+  if (route === "account") renderAccount();
+  if (route === "admin") renderAdmin();
+}
+
+function setAuthUI() {
+  $("#userChip").textContent = currentUser ? currentUser.email : "Гость";
+  $("#accountBtn").hidden = !!currentUser;
+  $("#logoutBtn").hidden = !currentUser;
+  const adminBtn = $("#adminNavBtn");
+  if (adminBtn) adminBtn.hidden = !currentUser || currentUser.role !== "admin";
+  $("#authGate").style.display = currentUser ? "none" : "block";
+}
+
+async function loadMe() {
+  try { const d = await api("/api/me"); currentUser = d.user; }
+  catch (_) { currentUser = null; }
+  setAuthUI();
+  if (currentUser) {
+    try { const f = await api("/api/favorites"); favorites = new Set(f.items); }
+    catch (_) { favorites = new Set(); }
+  } else { favorites = new Set(); }
+}
+
+async function loadCaptcha() {
+  try {
+    const r = await fetch("/", { credentials: "same-origin" });
+    const html = await r.text();
+    const m = html.match(/<div class="captcha-q">([^<]+)<\/div>/);
+    const token = html.match(/name="_csrf" value="([^"]+)"/);
+    if (m) $$(".captcha-q").forEach(e => e.textContent = m[1]);
+    if (token) $$('input[name="_csrf"]').forEach(e => e.value = token[1]);
+  } catch (_) {}
+}
+
+function showAlert(msg, type) {
+  const el = $("#gateAlert");
+  el.textContent = msg;
+  el.className = "alert show " + (type || "error");
+}
+
+$("#gateTabLogin").onclick = () => {
+  $("#gateLoginForm").style.display = "block";
+  $("#gateRegisterForm").style.display = "none";
+  $("#gateTabLogin").classList.add("active");
+  $("#gateTabRegister").classList.remove("active");
+};
+$("#gateTabRegister").onclick = () => {
+  $("#gateLoginForm").style.display = "none";
+  $("#gateRegisterForm").style.display = "block";
+  $("#gateTabRegister").classList.add("active");
+  $("#gateTabLogin").classList.remove("active");
+};
+
+$("#gateLoginForm").onsubmit = async (e) => {
+  e.preventDefault();
+  const fd = new FormData(e.currentTarget);
+  try {
+    await api("/api/login", { method: "POST", body: fd });
+    toast("Вход выполнен");
+    await loadMe();
+    navigate("home");
+  } catch (err) { showAlert(err.message); await loadCaptcha(); }
+};
+
+$("#gateRegisterForm").onsubmit = async (e) => {
+  e.preventDefault();
+  const fd = new FormData(e.currentTarget);
+  try {
+    await api("/api/register", { method: "POST", body: fd });
+    showAlert("Регистрация успешна", "success");
+    await loadMe();
+    navigate("home");
+  } catch (err) { showAlert(err.message); await loadCaptcha(); }
+};
+
+$("#logoutBtn").onclick = async () => {
+  try { await api("/api/logout", { method: "POST" }); } catch (_) {}
+  currentUser = null; favorites = new Set();
+  setAuthUI(); toast("Вы вышли"); navigate("home");
+};
+
+$("#accountBtn").onclick = () => { $("#authGate").scrollIntoView({ behavior: "smooth" }); };
+
+async function renderFavorites() {
+  const el = $("#favoritesList");
+  if (!currentUser) {
+    el.innerHTML = '<div class="empty">Войдите, чтобы увидеть избранное</div>';
+    return;
+  }
+  const ids = Array.from(favorites);
+  if (!ids.length) {
+    el.innerHTML = '<div class="empty">Пока пусто. Добавьте элементы из поиска.</div>';
+    return;
+  }
+  el.innerHTML = ids.map(id =>
+    `<div class="result"><div><b>${esc(id)}</b></div>
+     <button class="btn small danger" data-unfav="${esc(id)}">Удалить</button></div>`).join("");
+}
+
+document.addEventListener("click", async (e) => {
+  const unfav = e.target.closest("[data-unfav]");
+  if (unfav) {
+    try {
+      await api("/api/favorites/" + encodeURIComponent(unfav.dataset.unfav), { method: "DELETE" });
+      favorites.delete(unfav.dataset.unfav);
+      renderFavorites(); toast("Удалено");
+    } catch (err) { toast(err.message); }
+    return;
+  }
+  const fav = e.target.closest("[data-fav]");
+  if (fav) {
+    try {
+      await api("/api/favorites", { method: "POST",
+        body: new URLSearchParams({ id: fav.dataset.fav }) });
+      favorites.add(fav.dataset.fav); toast("Добавлено");
+      if ($("#page-favorites").classList.contains("active")) renderFavorites();
+    } catch (err) { toast(err.message); }
+    return;
+  }
+  const go = e.target.closest("[data-go]");
+  if (go) { navigate(go.dataset.go); return; }
+  const route = e.target.closest("[data-route]");
+  if (route) { navigate(route.dataset.route); return; }
+  const del = e.target.closest("[data-del-user]");
+  if (del) {
+    if (!confirm("Удалить пользователя?")) return;
+    try {
+      await api("/api/admin/users/" + del.dataset.delUser, { method: "DELETE" });
+      toast("Удалён"); await renderAdmin();
+    } catch (err) { toast(err.message); }
+  }
+});
+
+function renderAccount() {
+  const el = $("#accountContent");
+  if (!currentUser) {
+    el.innerHTML = '<div class="panel"><div class="empty">Вы не авторизованы</div></div>';
+    return;
+  }
+  el.innerHTML = `<div class="panel">
+    <div class="panel-title">Профиль</div>
+    <p>Email: <b>${esc(currentUser.email)}</b></p>
+    <p>Роль: <b>${currentUser.role === "admin" ? "Администратор" : "Пользователь"}</b></p>
+    <button class="btn danger" id="logoutBtn2">Выйти</button></div>`;
+  const b = $("#logoutBtn2");
+  if (b) b.onclick = () => $("#logoutBtn").click();
+}
+
+async function renderAdmin() {
+  const el = $("#usersTable");
+  if (!currentUser || currentUser.role !== "admin") { navigate("home"); return; }
+  try {
+    const d = await api("/api/admin/users");
+    el.innerHTML = d.users.map(u =>
+      `<tr><td>${esc(u.email)}</td>
+       <td><select class="field" data-role-id="${u.id}" ${u.id === currentUser.id ? "disabled" : ""}>
+         <option value="user" ${u.role === "user" ? "selected" : ""}>user</option>
+         <option value="admin" ${u.role === "admin" ? "selected" : ""}>admin</option>
+       </select></td>
+       <td>${esc(u.created)}</td>
+       <td>${u.id === currentUser.id ? "—" :
+         `<button class="btn small danger" data-del-user="${u.id}">Удалить</button>`}</td></tr>`).join("");
+  } catch (err) {
+    el.innerHTML = `<tr><td colspan="4">${esc(err.message)}</td></tr>`;
+  }
+}
+
+document.addEventListener("change", async (e) => {
+  const sel = e.target.closest("[data-role-id]");
+  if (sel) {
+    try {
+      await api("/api/admin/users/" + sel.dataset.roleId,
+        { method: "PATCH", body: new URLSearchParams({ role: sel.value }) });
+      toast("Роль изменена");
+    } catch (err) { toast(err.message); await renderAdmin(); }
+  }
+});
+
+$("#searchForm").onsubmit = async (e) => {
+  e.preventDefault();
+  const q = $("#searchInput").value.trim();
+  const out = $("#searchResults");
+  if (!q) { out.innerHTML = ""; return; }
+  try {
+    const d = await api("/api/search?q=" + encodeURIComponent(q));
+    if (!d.results.length) {
+      out.innerHTML = '<div class="empty">Ничего не найдено</div>';
+      return;
+    }
+    out.innerHTML = `<div class="result-list">${d.results.map(r =>
+      `<div class="result">
+        <div><b>${esc(r.title)}</b><div class="metric-note">${esc(r.desc)}</div></div>
+        <div style="display:flex;gap:6px">
+          <button class="btn small" data-go="${esc(r.route)}">Открыть</button>
+          <button class="btn small ${favorites.has(r.id) ? "primary" : ""}" data-fav="${esc(r.id)}">
+            ${favorites.has(r.id) ? "★" : "☆"}</button>
+        </div></div>`).join("")}</div>`;
+  } catch (err) {
+    out.innerHTML = `<div class="empty">${esc(err.message)}</div>`;
+  }
+};
+
+window.addEventListener("hashchange", () => {
+  const r = (location.hash || "#home").slice(1);
+  navigate(ALLOWED.indexOf(r) !== -1 ? r : "notfound");
+});
+
+(async function init() {
+  await loadMe();
+  renderTables();
+  renderBrands();
+  renderMetrics($("#homeMetrics"), 2024);
+  const r = (location.hash || "#home").slice(1);
+  navigate(ALLOWED.indexOf(r) !== -1 ? r : "home");
+})();
+</script>
+</body>
+</html>
+"""
+
+@app.route("/")
+def index():
+    return render_template_string(
+        INDEX_TEMPLATE,
+        csrf=csrf_token(),
+        captcha=make_captcha(),
+    )
+
+@app.route("/health")
+def health():
+    return jsonify({"ok": True})
+
+# ==================== API: auth ====================
+@app.post("/api/register")
+def api_register():
+    if not check_csrf():
+        return jsonify({"error": "CSRF"}), 400
+    data = request.form if request.form else (request.json or {})
+    email = (data.get("email") or "").strip().lower()
+    pwd = data.get("password") or ""
+    pwd2 = data.get("password2") or ""
+    cap = data.get("captcha") or ""
+
+    if not valid_email(email):
+        return jsonify({"error": "Некорректный email"}), 400
+    probs = password_problems(pwd)
+    if probs:
+        return jsonify({"error": "Пароль: " + ", ".join(probs)}), 400
+    if pwd != pwd2:
+        return jsonify({"error": "Пароли не совпадают"}), 400
+    if not check_captcha(cap):
+        make_captcha()
+        return jsonify({"error": "Неверная капча"}), 400
+
+    db = get_db()
+    try:
+        db.execute("INSERT INTO users(email, pass_hash, role, created) VALUES(?,?,?,?)",
+                   (email, hash_password(pwd), "user", time.strftime("%Y-%m-%d")))
+        db.commit()
+    except sqlite3.IntegrityError:
+        return jsonify({"error": "Пользователь уже существует"}), 409
+
+    session["user_id"] = db.execute("SELECT id FROM users WHERE email=?", (email,)).fetchone()["id"]
+    make_captcha()
+    return jsonify({"ok": True, "email": email, "role": "user"})
+
+@app.post("/api/login")
+def api_login():
+    if not check_csrf():
+        return jsonify({"error": "CSRF"}), 400
+    data = request.form if request.form else (request.json or {})
+    email = (data.get("email") or "").strip().lower()
+    pwd = data.get("password") or ""
+    cap = data.get("captcha") or ""
+
+    if not valid_email(email):
+        return jsonify({"error": "Некорректный email"}), 400
+
+    db = get_db()
+    row = db.execute("SELECT count, until FROM login_attempts WHERE email=?", (email,)).fetchone()
+    if row and time.time() < row["until"]:
+        wait = int(row["until"] - time.time()) + 1
+        return jsonify({"error": f"Слишком много попыток. Подождите {wait} сек."}), 429
+
+    if not check_captcha(cap):
+        make_captcha()
+        return jsonify({"error": "Неверная капча"}), 400
+
+    user = db.execute("SELECT id, pass_hash, role FROM users WHERE email=?", (email,)).fetchone()
+    if not user or not check_password(pwd, user["pass_hash"]):
+        cnt = (row["count"] if row else 0) + 1
+        until = time.time() + 60 if cnt >= 5 else 0
+        if cnt >= 5: cnt = 0
+        db.execute("INSERT INTO login_attempts(email, count, until) VALUES(?,?,?) "
+                   "ON CONFLICT(email) DO UPDATE SET count=excluded.count, until=excluded.until",
+                   (email, cnt, until))
+        db.commit()
+        make_captcha()
+        return jsonify({"error": "Неверный email или пароль"}), 401
+
+    db.execute("DELETE FROM login_attempts WHERE email=?", (email,))
+    db.commit()
+    session["user_id"] = user["id"]
+    make_captcha()
+    return jsonify({"ok": True, "email": email, "role": user["role"]})
+
+@app.post("/api/logout")
+def api_logout():
+    if not check_csrf():
+        return jsonify({"error": "CSRF"}), 400
+    session.clear()
+    return jsonify({"ok": True})
+
+@app.get("/api/me")
+def api_me():
+    uid = session.get("user_id")
+    if not uid:
+        return jsonify({"user": None})
+    row = get_db().execute("SELECT id, email, role FROM users WHERE id=?", (uid,)).fetchone()
+    return jsonify({"user": dict(row) if row else None})
+
+# ==================== API: favorites ====================
+@app.get("/api/favorites")
+@login_required
+def api_fav_list():
+    rows = get_db().execute("SELECT item_id FROM favorites WHERE user_id=?",
+                            (session["user_id"],)).fetchall()
+    return jsonify({"items": [r["item_id"] for r in rows]})
+
+@app.post("/api/favorites")
+@login_required
+def api_fav_add():
+    if not check_csrf():
+        return jsonify({"error": "CSRF"}), 400
+    data = request.form if request.form else (request.json or {})
+    item = data.get("id")
+    if not item:
+        return jsonify({"error": "id required"}), 400
+    db = get_db()
+    db.execute("INSERT OR IGNORE INTO favorites(user_id, item_id) VALUES(?,?)",
+               (session["user_id"], item))
+    db.commit()
+    return jsonify({"ok": True})
+
+@app.delete("/api/favorites/<item_id>")
+@login_required
+def api_fav_del(item_id):
+    if not check_csrf():
+        return jsonify({"error": "CSRF"}), 400
+    db = get_db()
+    db.execute("DELETE FROM favorites WHERE user_id=? AND item_id=?",
+               (session["user_id"], item_id))
+    db.commit()
+    return jsonify({"ok": True})
+
+# ==================== API: search ====================
+@app.get("/api/search")
+def api_search():
+    q = (request.args.get("q") or "").strip().lower()
+    if not q:
+        return jsonify({"results": []})
+    words = [w for w in re.split(r"\s+", q) if w]
+    res = [x for x in SEARCH_INDEX
+           if any(w in (x["title"] + " " + x["desc"] + " " + x["keywords"]).lower()
+                  for w in words)]
+    return jsonify({"results": res})
+
+# ==================== API: admin ====================
+@app.get("/api/admin/users")
+@admin_required
+def admin_users():
+    rows = get_db().execute("SELECT id, email, role, created FROM users ORDER BY id").fetchall()
+    return jsonify({"users": [dict(r) for r in rows]})
+
+@app.patch("/api/admin/users/<int:uid>")
+@admin_required
+def admin_set_role(uid):
+    if not check_csrf():
+        return jsonify({"error": "CSRF"}), 400
+    data = request.form if request.form else (request.json or {})
+    role = data.get("role")
+    if role not in ("user", "admin"):
+        return jsonify({"error": "bad role"}), 400
+    db = get_db()
+    db.execute("UPDATE users SET role=? WHERE id=?", (role, uid))
+    db.commit()
+    return jsonify({"ok": True})
+
+@app.delete("/api/admin/users/<int:uid>")
+@admin_required
+def admin_del_user(uid):
+    if not check_csrf():
+        return jsonify({"error": "CSRF"}), 400
+    if uid == session.get("user_id"):
+        return jsonify({"error": "Нельзя удалить себя"}), 400
+    db = get_db()
+    db.execute("DELETE FROM users WHERE id=?", (uid,))
+    db.commit()
+    return jsonify({"ok": True})
+
+# ==================== 404 ====================
+@app.errorhandler(404)
+def not_found(e):
+    if request.path.startswith("/api/"):
+        return jsonify({"error": "not found"}), 404
+    return render_template_string(
+        INDEX_TEMPLATE, csrf=csrf_token(), captcha=make_captcha()
+    ), 404
+
+if __name__ == "__main__":
+    init_db()
+    app.run(host="127.0.0.1", port=5000, debug=False)
