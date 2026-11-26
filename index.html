@@ -1,932 +1,1467 @@
+#!/usr/bin/env python3
 """
-Тверской автопарк — единый файл приложения.
+Тверская область: 36 муниципалитетов — 36 фактов
+Полностью готовый к запуску квиз-география сайт.
 Запуск: pip install flask && python app.py
-Демо-админ: admin@tver-auto.local / Admin123!
 """
-import hashlib
-import hmac
-import re
-import secrets
-import sqlite3
-import time
-from functools import wraps
-from pathlib import Path
 
+import os
+import re
+import sqlite3
+import hashlib
+import secrets
+import random
+import json
+import time
+from datetime import datetime
+from functools import wraps
 from flask import (
-    Flask, g, jsonify, render_template_string, request, session, Response
+    Flask, request, session, jsonify, redirect, url_for,
+    render_template_string, g, abort, make_response
 )
 
-BASE_DIR = Path(__file__).parent
-DB_PATH = BASE_DIR / "site.db"
+# ---------------------------------------------------------------------------
+# CONFIG
+# ---------------------------------------------------------------------------
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+DB_PATH = os.path.join(BASE_DIR, "site.db")
+SECRET_KEY = "tver-oblast-secret-key-change-in-production-2024"
 
 app = Flask(__name__)
-app.config.update(
-    SECRET_KEY=secrets.token_hex(32),
-    SESSION_COOKIE_HTTPONLY=True,
-    SESSION_COOKIE_SAMESITE="Lax",
-    MAX_CONTENT_LENGTH=2 * 1024 * 1024,
-)
+app.config["SECRET_KEY"] = SECRET_KEY
+app.config["JSON_AS_ASCII"] = False
+app.config["MAX_CONTENT_LENGTH"] = 1 * 1024 * 1024
 
-# ==================== БД ====================
+# ---------------------------------------------------------------------------
+# DATABASE HELPERS
+# ---------------------------------------------------------------------------
 def get_db():
     if "db" not in g:
         g.db = sqlite3.connect(DB_PATH)
         g.db.row_factory = sqlite3.Row
+        g.db.execute("PRAGMA foreign_keys = ON")
     return g.db
 
+
 @app.teardown_appcontext
-def close_db(exc):
+def close_db(exception=None):
     db = g.pop("db", None)
     if db is not None:
         db.close()
 
+
 def init_db():
-    db = sqlite3.connect(DB_PATH)
-    db.executescript("""
-    CREATE TABLE IF NOT EXISTS users (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        email TEXT UNIQUE NOT NULL,
-        pass_hash TEXT NOT NULL,
-        role TEXT NOT NULL DEFAULT 'user',
-        created TEXT NOT NULL
-    );
-    CREATE TABLE IF NOT EXISTS favorites (
-        user_id INTEGER NOT NULL,
-        item_id TEXT NOT NULL,
-        PRIMARY KEY (user_id, item_id),
-        FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
-    );
-    CREATE TABLE IF NOT EXISTS login_attempts (
-        email TEXT PRIMARY KEY,
-        count INTEGER NOT NULL DEFAULT 0,
-        until REAL NOT NULL DEFAULT 0
-    );
+    """Создаёт таблицы и демо-админа."""
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    c = conn.cursor()
+    c.executescript("""
+        CREATE TABLE IF NOT EXISTS users (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            email TEXT UNIQUE NOT NULL,
+            pass_hash TEXT NOT NULL,
+            role TEXT NOT NULL DEFAULT 'user',
+            created TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS favorites (
+            user_id INTEGER NOT NULL,
+            item_id INTEGER NOT NULL,
+            PRIMARY KEY (user_id, item_id)
+        );
+        CREATE TABLE IF NOT EXISTS login_attempts (
+            email TEXT PRIMARY KEY,
+            count INTEGER NOT NULL DEFAULT 0,
+            until REAL NOT NULL DEFAULT 0
+        );
+        CREATE TABLE IF NOT EXISTS quiz_results (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER,
+            score INTEGER NOT NULL,
+            total INTEGER NOT NULL,
+            created TEXT NOT NULL
+        );
     """)
-    row = db.execute("SELECT id FROM users WHERE email=?", ("admin@tver-auto.local",)).fetchone()
+    # Демо-админ
+    admin_email = "admin@tver-auto.local"
+    row = c.execute("SELECT id FROM users WHERE email = ?", (admin_email,)).fetchone()
     if not row:
-        db.execute(
-            "INSERT INTO users(email, pass_hash, role, created) VALUES(?,?,?,?)",
-            ("admin@tver-auto.local", hash_password("Admin123!"), "admin", "2026-01-01"),
+        salt = secrets.token_hex(16)
+        pw = "Admin123!"
+        pwd_hash = hash_password(pw, salt)
+        c.execute(
+            "INSERT INTO users (email, pass_hash, role, created) VALUES (?,?,?,?)",
+            (admin_email, pwd_hash, "admin", datetime.utcnow().isoformat())
         )
-    db.commit()
-    db.close()
+    conn.commit()
+    conn.close()
 
-# ==================== Пароли ====================
-def hash_password(p: str) -> str:
-    return hashlib.sha256(("tva_static_salt_v1" + p).encode("utf-8")).hexdigest()
 
-def check_password(p: str, h: str) -> bool:
-    return hmac.compare_digest(hash_password(p), h)
+# ---------------------------------------------------------------------------
+# PASSWORD HASHING
+# ---------------------------------------------------------------------------
+def hash_password(password: str, salt: str = None) -> str:
+    if salt is None:
+        salt = secrets.token_hex(16)
+    dk = hashlib.sha256((salt + password).encode("utf-8")).hexdigest()
+    return f"{salt}${dk}"
 
-# ==================== CSRF ====================
-def csrf_token() -> str:
-    if "csrf" not in session:
-        session["csrf"] = secrets.token_hex(24)
-    return session["csrf"]
 
-def check_csrf() -> bool:
-    sent = request.form.get("_csrf", "") or request.headers.get("X-CSRF-Token", "")
-    return bool(sent) and hmac.compare_digest(sent, session.get("csrf", ""))
-
-# ==================== Валидация ====================
-EMAIL_RE = re.compile(r"^[^\s@]+@[^\s@]+\.[A-Za-zА-Яа-яЁё]{2,}$")
-
-def valid_email(v: str) -> bool:
-    return bool(EMAIL_RE.match(v or ""))
-
-def password_problems(p: str):
-    probs = []
-    if len(p or "") < 8: probs.append("не менее 8 символов")
-    if not re.search(r"[a-zа-я]", p or ""): probs.append("строчная буква")
-    if not re.search(r"[A-ZА-ЯЁ]", p or ""): probs.append("заглавная буква")
-    if not re.search(r"[0-9]", p or ""): probs.append("цифра")
-    if not re.search(r"[^A-Za-zА-Яа-яЁё0-9]", p or ""): probs.append("спецсимвол")
-    return probs
-
-# ==================== Капча ====================
-def make_captcha():
-    a, b = secrets.randbelow(8) + 2, secrets.randbelow(8) + 1
-    session["captcha_hash"] = hashlib.sha256(str(a + b).encode()).hexdigest()
-    session["captcha_q"] = f"{a} + {b} = ?"
-    return session["captcha_q"]
-
-def check_captcha(value: str) -> bool:
-    if not value or not session.get("captcha_hash"):
+def verify_password(password: str, stored: str) -> bool:
+    try:
+        salt, _ = stored.split("$", 1)
+        return hash_password(password, salt) == stored
+    except Exception:
         return False
-    return hmac.compare_digest(
-        hashlib.sha256(value.strip().encode()).hexdigest(),
-        session["captcha_hash"],
-    )
 
-# ==================== Декораторы ====================
+
+# ---------------------------------------------------------------------------
+# CSRF
+# ---------------------------------------------------------------------------
+def get_csrf_token() -> str:
+    if "_csrf" not in session:
+        session["_csrf"] = secrets.token_hex(32)
+    return session["_csrf"]
+
+
+def validate_csrf() -> bool:
+    token = request.form.get("_csrf") or request.headers.get("X-CSRF-Token")
+    if not token:
+        return False
+    return token == session.get("_csrf")
+
+
+def csrf_required(f):
+    @wraps(f)
+    def wrapper(*args, **kwargs):
+        if request.method in ("POST", "PUT", "PATCH", "DELETE"):
+            if not validate_csrf():
+                return jsonify({"error": "CSRF token invalid or missing"}), 400
+        return f(*args, **kwargs)
+    return wrapper
+
+
+# ---------------------------------------------------------------------------
+# CAPTCHA
+# ---------------------------------------------------------------------------
+def generate_captcha():
+    a = random.randint(1, 9)
+    b = random.randint(1, 9)
+    session["captcha_answer"] = hashlib.sha256(str(a + b).encode()).hexdigest()
+    return a, b
+
+
+def check_captcha(user_answer) -> bool:
+    expected = session.get("captcha_answer")
+    if not expected or user_answer is None:
+        return False
+    try:
+        return hashlib.sha256(str(user_answer).strip().encode()).hexdigest() == expected
+    except Exception:
+        return False
+
+
+# ---------------------------------------------------------------------------
+# AUTH DECORATORS
+# ---------------------------------------------------------------------------
 def login_required(f):
     @wraps(f)
-    def w(*a, **kw):
-        if not session.get("user_id"):
-            return jsonify({"error": "auth required"}), 401
-        return f(*a, **kw)
-    return w
+    def wrapper(*args, **kwargs):
+        if "user_id" not in session:
+            return jsonify({"error": "unauthorized"}), 401
+        return f(*args, **kwargs)
+    return wrapper
+
 
 def admin_required(f):
     @wraps(f)
-    def w(*a, **kw):
-        uid = session.get("user_id")
-        if not uid:
-            return jsonify({"error": "auth required"}), 401
-        row = get_db().execute("SELECT role FROM users WHERE id=?", (uid,)).fetchone()
-        if not row or row["role"] != "admin":
+    def wrapper(*args, **kwargs):
+        if "user_id" not in session:
+            return jsonify({"error": "unauthorized"}), 401
+        if session.get("role") != "admin":
             return jsonify({"error": "forbidden"}), 403
-        return f(*a, **kw)
-    return w
+        return f(*args, **kwargs)
+    return wrapper
 
-# ==================== Заголовки безопасности ====================
+
+# ---------------------------------------------------------------------------
+# SECURITY HEADERS
+# ---------------------------------------------------------------------------
 @app.after_request
-def security_headers(resp):
-    resp.headers["X-Content-Type-Options"] = "nosniff"
-    resp.headers["X-Frame-Options"] = "DENY"
-    resp.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
-    resp.headers["Content-Security-Policy"] = (
+def add_security_headers(response):
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+    response.headers["Content-Security-Policy"] = (
         "default-src 'self'; "
-        "img-src 'self' https://commons.wikimedia.org data:; "
-        "style-src 'self' 'unsafe-inline'; "
         "script-src 'self' 'unsafe-inline'; "
+        "style-src 'self' 'unsafe-inline'; "
+        "img-src 'self' data:; "
+        "connect-src 'self'; "
+        "font-src 'self'; "
+        "base-uri 'self'; "
+        "form-action 'self'; "
         "frame-ancestors 'none';"
     )
-    resp.headers["Permissions-Policy"] = "geolocation=(), microphone=(), camera=()"
-    return resp
+    response.headers["Permissions-Policy"] = "geolocation=(), microphone=(), camera=()"
+    return response
 
-# ==================== Данные ====================
-SEARCH_INDEX = [
-    {"id": "section:fleet", "title": "Автомобильный парк", "route": "fleet",
-     "desc": "Общее количество транспортных средств и основные категории.",
-     "keywords": "автопарк автомобили транспорт всего количество"},
-    {"id": "metric:cars", "title": "Легковые автомобили", "route": "fleet",
-     "desc": "Количество и доля легковых автомобилей.", "keywords": "легковые автомобили"},
-    {"id": "metric:trucks", "title": "Грузовые автомобили", "route": "fleet",
-     "desc": "Количество и доля грузовых автомобилей.", "keywords": "грузовые автомобили"},
-    {"id": "metric:buses", "title": "Автобусы", "route": "fleet",
-     "desc": "Количество автобусов в опубликованной статистике.", "keywords": "автобусы транспорт"},
-    {"id": "section:brands", "title": "Марки и модели", "route": "brands",
-     "desc": "Популярные марки и модели на вторичном рынке.",
-     "keywords": "марки модели LADA Renault Volkswagen Hyundai Ford"},
-    {"id": "section:age", "title": "Возраст автомобилей", "route": "age",
-     "desc": "Историческая оценка среднего возраста.", "keywords": "возраст лет"},
-    {"id": "section:municipalities", "title": "Муниципалитеты", "route": "municipalities",
-     "desc": "Автопарк городов и районов.", "keywords": "муниципалитеты города Тверь районы"},
-    {"id": "section:regions", "title": "Сравнение регионов", "route": "regions",
-     "desc": "Автомобили на 1000 жителей по регионам РФ.", "keywords": "регионы сравнение 417 Росстат"},
-    {"id": "section:dynamics", "title": "Динамика", "route": "dynamics",
-     "desc": "Исторические тренды автопарка.", "keywords": "динамика тренды годы"},
-    {"id": "section:parking", "title": "Парковки", "route": "parking",
-     "desc": "Парковочные пространства Твери.", "keywords": "парковки места Тверь карта"},
-    {"id": "section:sources", "title": "Источники", "route": "sources",
-     "desc": "Официальные источники и методология.", "keywords": "источники методология росстат"},
+
+# ---------------------------------------------------------------------------
+# 36 MUNICIPALITIES DATA
+# ---------------------------------------------------------------------------
+MUNICIPALITIES = [
+    {"id": 1, "name": "Тверь", "type": "городской округ", "center": "Тверь",
+     "fact": "Тверь является административным центром Тверской области и одним из древнейших городов России, основанным в 1135 году.",
+     "population": 424969, "year": 2024, "area": 152.2, "emoji": "🏛️", "color": "#2868d7"},
+    {"id": 2, "name": "Торжок", "type": "городской округ", "center": "Торжок",
+     "fact": "Торжок известен как центр золотного шитья и родина первой российской пожарной каланчи.",
+     "population": 43000, "year": 2024, "area": 58.8, "emoji": "🪡", "color": "#e63946"},
+    {"id": 3, "name": "Ржев", "type": "городской округ", "center": "Ржев",
+     "fact": "Ржев — город воинской славы, место кровопролитных боёв Ржевской битвы 1942–1943 годов.",
+     "population": 57000, "year": 2024, "area": 56.2, "emoji": "⚔️", "color": "#6a4c93"},
+    {"id": 4, "name": "Кимры", "type": "городской округ", "center": "Кимры",
+     "fact": "Кимры называют «столицей сапожного царства» — здесь шили обувь для всей России с XVIII века.",
+     "population": 41000, "year": 2024, "area": 61.5, "emoji": "👢", "color": "#2a9d8f"},
+    {"id": 5, "name": "Конаково", "type": "городской округ", "center": "Конаково",
+     "fact": "Конаково стоит на берегу Иваньковского водохранилища и славится своим фарфоровым заводом.",
+     "population": 33000, "year": 2024, "area": 48.3, "emoji": "🏺", "color": "#e76f51"},
+    {"id": 6, "name": "Вышний Волочёк", "type": "городской округ", "center": "Вышний Волочёк",
+     "fact": "Вышний Волочёк — «русская Венеция» благодаря уникальной системе каналов и шлюзов XVIII века.",
+     "population": 44000, "year": 2024, "area": 54.1, "emoji": "🚰", "color": "#457b9d"},
+    {"id": 7, "name": "Осташков", "type": "городской округ", "center": "Осташков",
+     "fact": "Осташков — ворота к озеру Селигер и древнейшему монастырю Нило-Столобенской пустыни.",
+     "population": 15000, "year": 2024, "area": 38.7, "emoji": "⛪", "color": "#264653"},
+    {"id": 8, "name": "Кашин", "type": "городской округ", "center": "Кашин",
+     "fact": "Кашин известен как город-курорт с минеральными источниками и старинными храмами.",
+     "population": 14000, "year": 2024, "area": 42.6, "emoji": "💧", "color": "#2a9d8f"},
+    {"id": 9, "name": "Бежецк", "type": "городской округ", "center": "Бежецк",
+     "fact": "Бежецк — родина знаменитой поэтессы Анны Ахматовой, здесь прошло её детство.",
+     "population": 20000, "year": 2024, "area": 40.1, "emoji": "📜", "color": "#e9c46a"},
+    {"id": 10, "name": "Бологое", "type": "городской округ", "center": "Бологое",
+     "fact": "Бологое называют «железнодорожной столицей» — здесь пересекаются магистрали Москва–Петербург.",
+     "population": 21000, "year": 2024, "area": 44.9, "emoji": "🚂", "color": "#457b9d"},
+    {"id": 11, "name": "Удомля", "type": "городской округ", "center": "Удомля",
+     "fact": "Удомля — город энергетиков с Калининской АЭС, одним из крупнейших атомных объектов России.",
+     "population": 27000, "year": 2024, "area": 37.4, "emoji": "⚡", "color": "#f4a261"},
+    {"id": 12, "name": "Нелидово", "type": "городской округ", "center": "Нелидово",
+     "fact": "Нелидово расположен на Валдайской возвышенности, известен чистым воздухом и лесами.",
+     "population": 16000, "year": 2024, "area": 35.8, "emoji": "🌲", "color": "#2a9d8f"},
+    {"id": 13, "name": "Западная Двина", "type": "муниципальный район", "center": "Западная Двина",
+     "fact": "Западная Двина — западные ворота области, здесь протекает река Западная Двина.",
+     "population": 10000, "year": 2024, "area": 32.5, "emoji": "🌊", "color": "#457b9d"},
+    {"id": 14, "name": "Андреаполь", "type": "муниципальный район", "center": "Андреаполь",
+     "fact": "Андреаполь — лесной и озёрный край, известный заповедными валдайскими лесами.",
+     "population": 9000, "year": 2024, "area": 34.2, "emoji": "🦌", "color": "#264653"},
+    {"id": 15, "name": "Лихославль", "type": "муниципальный район", "center": "Лихославль",
+     "fact": "Лихославль — центр льноводства и «город мастеров» с богатыми ремёсленными традициями.",
+     "population": 12000, "year": 2024, "area": 31.7, "emoji": "🌾", "color": "#e9c46a"},
+    {"id": 16, "name": "Старица", "type": "муниципальный район", "center": "Старица",
+     "fact": "Старица — древний город на Волге с пещерным монастырём и белокаменными храмами.",
+     "population": 11000, "year": 2024, "area": 36.9, "emoji": "🏰", "color": "#6a4c93"},
+    {"id": 17, "name": "Зубцов", "type": "муниципальный район", "center": "Зубцов",
+     "fact": "Зубцов расположен на слиянии Волги и Вазузы, известен с XIII века.",
+     "population": 7000, "year": 2024, "area": 29.8, "emoji": "🏞️", "color": "#2a9d8f"},
+    {"id": 18, "name": "Кимрский район", "type": "муниципальный район", "center": "Кимры",
+     "fact": "Кимрский район славится сапожными промыслами и живописными берегами Волги.",
+     "population": 12000, "year": 2024, "area": 31.2, "emoji": "👞", "color": "#e76f51"},
+    {"id": 19, "name": "Калининский район", "type": "муниципальный район", "center": "Тверь",
+     "fact": "Калининский район окружает Тверь и известен сельским хозяйством и лесными угодьями.",
+     "population": 42000, "year": 2024, "area": 33.8, "emoji": "🌻", "color": "#e9c46a"},
+    {"id": 20, "name": "Конаковский район", "type": "муниципальный район", "center": "Конаково",
+     "fact": "Конаковский район — центр энергетики и туризма на Иваньковском водохранилище.",
+     "population": 35000, "year": 2024, "area": 34.5, "emoji": "💡", "color": "#f4a261"},
+    {"id": 21, "name": "Торжокский район", "type": "муниципальный район", "center": "Торжок",
+     "fact": "Торжокский район славится золотным шитьём и памятниками деревянного зодчества.",
+     "population": 18000, "year": 2024, "area": 37.1, "emoji": "🧵", "color": "#e63946"},
+    {"id": 22, "name": "Ржевский район", "type": "муниципальный район", "center": "Ржев",
+     "fact": "Ржевский район хранит память о Ржевской битве и мемориал Советскому солдату.",
+     "population": 14000, "year": 2024, "area": 35.4, "emoji": "🕯️", "color": "#6a4c93"},
+    {"id": 23, "name": "Бежецкий район", "type": "муниципальный район", "center": "Бежецк",
+     "fact": "Бежецкий район — край льноводства и родина многих деятелей русской культуры.",
+     "population": 13000, "year": 2024, "area": 32.9, "emoji": "🌾", "color": "#e9c46a"},
+    {"id": 24, "name": "Вышневолоцкий район", "type": "муниципальный район", "center": "Вышний Волочёк",
+     "fact": "Вышневолоцкий район известен старинной водной системой и озёрными пейзажами.",
+     "population": 15000, "year": 2024, "area": 36.3, "emoji": "🚣", "color": "#457b9d"},
+    {"id": 25, "name": "Бологовский район", "type": "муниципальный район", "center": "Бологое",
+     "fact": "Бологовский район — крупный железнодорожный узел и край озёр Валдая.",
+     "population": 11000, "year": 2024, "area": 33.6, "emoji": "🛤️", "color": "#457b9d"},
+    {"id": 26, "name": "Кашинский район", "type": "муниципальный район", "center": "Кашин",
+     "fact": "Кашинский район славится минеральными водами, санаториями и древними храмами.",
+     "population": 10000, "year": 2024, "area": 31.4, "emoji": "💧", "color": "#2a9d8f"},
+    {"id": 27, "name": "Калязинский район", "type": "муниципальный район", "center": "Калязин",
+     "fact": "Калязинский район знаменит затопленной колокольней на водах Угличского водохранилища.",
+     "population": 12000, "year": 2024, "area": 34.8, "emoji": "🔔", "color": "#457b9d"},
+    {"id": 28, "name": "Кесовогорский район", "type": "муниципальный район", "center": "Кесова Гора",
+     "fact": "Кесовогорский район — тихий уголок Тверской области с холмистым рельефом.",
+     "population": 6000, "year": 2024, "area": 28.9, "emoji": "⛰️", "color": "#264653"},
+    {"id": 29, "name": "Краснохолмский район", "type": "муниципальный район", "center": "Красный Холм",
+     "fact": "Краснохолмский район известен старинными усадьбами и живописной природой.",
+     "population": 8000, "year": 2024, "area": 30.2, "emoji": "🏡", "color": "#e76f51"},
+    {"id": 30, "name": "Кувшиновский район", "type": "муниципальный район", "center": "Кувшиново",
+     "fact": "Кувшиновский район — край бумажников, здесь работает старейшая бумажная фабрика.",
+     "population": 9000, "year": 2024, "area": 29.6, "emoji": "📄", "color": "#e9c46a"},
+    {"id": 31, "name": "Лесной район", "type": "муниципальный район", "center": "Лесное",
+     "fact": "Лесной район — самый лесной уголок области, край охоты и рыбалки.",
+     "population": 4000, "year": 2024, "area": 27.3, "emoji": "🌳", "color": "#2a9d8f"},
+    {"id": 32, "name": "Максатихинский район", "type": "муниципальный район", "center": "Максатиха",
+     "fact": "Максатихинский район — центр льноводства и народных промыслов на реке Мологе.",
+     "population": 10000, "year": 2024, "area": 31.9, "emoji": "🌾", "color": "#e9c46a"},
+    {"id": 33, "name": "Молоковский район", "type": "муниципальный район", "center": "Молоково",
+     "fact": "Молоковский район — родина сыроварения и молочных традиций Тверской земли.",
+     "population": 5000, "year": 2024, "area": 28.4, "emoji": "🧀", "color": "#f4a261"},
+    {"id": 34, "name": "Оленинский район", "type": "муниципальный район", "center": "Оленино",
+     "fact": "Оленинский район расположен на Валдае и известен охотничьими угодьями.",
+     "population": 7000, "year": 2024, "area": 30.8, "emoji": "🦌", "color": "#264653"},
+    {"id": 35, "name": "Пеновский район", "type": "муниципальный район", "center": "Пено",
+     "fact": "Пеновский район — край озёр и истоков Волги, центр туризма на Селигере.",
+     "population": 6000, "year": 2024, "area": 29.1, "emoji": "🌊", "color": "#457b9d"},
+    {"id": 36, "name": "Рамешковский район", "type": "муниципальный район", "center": "Рамешки",
+     "fact": "Рамешковский район — родина героя-партизана и живописных тверских лесов.",
+     "population": 5000, "year": 2024, "area": 28.7, "emoji": "🌲", "color": "#2a9d8f"},
 ]
 
-# ==================== Страницы ====================
-INDEX_TEMPLATE = r"""<!doctype html>
+MUNICIPALITIES_BY_ID = {m["id"]: m for m in MUNICIPALITIES}
+
+
+# ---------------------------------------------------------------------------
+# LOGIN RATE LIMITING
+# ---------------------------------------------------------------------------
+MAX_ATTEMPTS = 5
+LOCK_SECONDS = 60
+
+
+def check_rate_limit(email: str):
+    db = get_db()
+    row = db.execute("SELECT count, until FROM login_attempts WHERE email = ?", (email,)).fetchone()
+    if not row:
+        return True, 0
+    now = time.time()
+    if row["until"] and now < row["until"]:
+        return False, int(row["until"] - now) + 1
+    if row["until"] and now >= row["until"]:
+        db.execute("DELETE FROM login_attempts WHERE email = ?", (email,))
+        db.commit()
+        return True, 0
+    return True, 0
+
+
+def record_failed_attempt(email: str):
+    db = get_db()
+    now = time.time()
+    row = db.execute("SELECT count, until FROM login_attempts WHERE email = ?", (email,)).fetchone()
+    if row:
+        count = row["count"] + 1
+        until = now + LOCK_SECONDS if count >= MAX_ATTEMPTS else row["until"]
+        db.execute("UPDATE login_attempts SET count = ?, until = ? WHERE email = ?", (count, until, email))
+    else:
+        count = 1
+        until = now + LOCK_SECONDS if count >= MAX_ATTEMPTS else 0
+        db.execute("INSERT INTO login_attempts (email, count, until) VALUES (?,?,?)", (email, count, until))
+    db.commit()
+
+
+def reset_attempts(email: str):
+    db = get_db()
+    db.execute("DELETE FROM login_attempts WHERE email = ?", (email,))
+    db.commit()
+
+
+# ---------------------------------------------------------------------------
+# VALIDATION
+# ---------------------------------------------------------------------------
+EMAIL_RE = re.compile(r"^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$")
+
+
+def validate_password(pw: str):
+    errors = []
+    if len(pw) < 8:
+        errors.append("Пароль должен содержать минимум 8 символов")
+    if not re.search(r"[a-z]", pw):
+        errors.append("Пароль должен содержать строчную букву")
+    if not re.search(r"[A-Z]", pw):
+        errors.append("Пароль должен содержать заглавную букву")
+    if not re.search(r"[0-9]", pw):
+        errors.append("Пароль должен содержать цифру")
+    if not re.search(r"[^A-Za-z0-9]", pw):
+        errors.append("Пароль должен содержать спецсимвол")
+    return errors
+
+
+# ---------------------------------------------------------------------------
+# HTML TEMPLATE (SPA)
+# ---------------------------------------------------------------------------
+INDEX_TEMPLATE = r"""<!DOCTYPE html>
 <html lang="ru">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta http-equiv="X-Content-Type-Options" content="nosniff">
-<meta name="theme-color" content="#f5f7fa">
-<meta name="description" content="Тверской автопарк — статистика автомобильного парка Тверской области.">
-<title>Тверской автопарк</title>
+<title>Тверская область: 36 муниципалитетов — 36 фактов</title>
 <style>
-:root{--bg:#f4f6f8;--surface:#fff;--ink:#17212b;--muted:#74808c;--line:#e5e9ee;--blue:#2868d7;--blue2:#edf3ff;--red:#c44343;--shadow:0 8px 30px rgba(27,43,60,.055);--radius:15px}
-*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:14px/1.55 system-ui,-apple-system,"Segoe UI",sans-serif}
-button,input,select{font:inherit}button{cursor:pointer}a{color:inherit;text-decoration:none}
-.topbar{height:64px;background:#fff;border-bottom:1px solid var(--line);position:sticky;top:0;z-index:30}
-.topinner{max-width:1180px;height:100%;margin:auto;padding:0 20px;display:flex;align-items:center;gap:18px}
-.brand{font-weight:900;letter-spacing:-.5px}.brand span{color:var(--blue)}
-.nav{display:flex;gap:4px;flex:1;flex-wrap:wrap}
-.nav button{border:0;background:transparent;padding:8px 10px;border-radius:8px;font-size:12px;font-weight:600;color:#687582}
-.nav button.active,.nav button:hover{background:var(--blue2);color:var(--blue)}
-.btn{border:1px solid var(--line);background:#fff;border-radius:8px;padding:8px 12px;font-weight:700;font-size:12px}
-.btn.primary{background:var(--blue);border-color:var(--blue);color:#fff}
-.btn.danger{color:var(--red);border-color:#f0d6d6}
-.btn.small{padding:5px 8px;font-size:11px}
-.container{max-width:1120px;margin:auto;padding:0 20px}
-main{padding:24px 0 60px;min-height:70vh}
-.page{display:none}.page.active{display:block}
-h1{font-size:clamp(28px,4vw,44px);letter-spacing:-1.5px;margin:12px 0}
-h2{font-size:22px;margin:0 0 12px}
-.cards{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin:16px 0}
-.card,.panel{background:#fff;border:1px solid var(--line);border-radius:var(--radius);box-shadow:var(--shadow)}
-.card{padding:16px}.metric-label{font-size:11px;color:var(--muted)}.metric{font-size:26px;font-weight:800;margin:6px 0}
-.metric-note{font-size:10px;color:var(--muted)}
-.panel{padding:18px;margin-bottom:14px}.panel-title{font-weight:800;margin-bottom:10px}
-table{width:100%;border-collapse:collapse;font-size:12px}th,td{padding:10px;border-bottom:1px solid var(--line);text-align:left}
-th{font-size:10px;text-transform:uppercase;color:var(--muted)}
-.field{background:#fff;border:1px solid var(--line);border-radius:8px;padding:9px 10px;width:100%;min-height:36px;font-size:12px}
-.field-label{display:block;font-size:11px;font-weight:700;color:#52606d;margin-bottom:5px}
-.form-group{margin-bottom:12px}
-.alert{padding:9px 11px;border-radius:8px;font-size:11px;margin:8px 0;display:none}
-.alert.show{display:block}
-.alert.error{background:#fff1f1;color:#a83434}
-.alert.success{background:#effaf5;color:#167151}
-.captcha-box{border:1px dashed #bdc9d8;border-radius:8px;padding:10px;background:#f8fafc}
-.captcha-q{font-size:16px;font-weight:800;margin-bottom:6px}
-.auth-shell{max-width:460px;margin:20px auto}
-.auth-tabs{display:flex;gap:6px;background:#f1f4f7;border-radius:8px;padding:4px;margin-bottom:14px}
-.auth-tabs button{flex:1;border:0;background:transparent;border-radius:6px;padding:8px;font-size:12px;font-weight:700;color:#71808d}
-.auth-tabs button.active{background:#fff;color:var(--blue)}
-.toast{position:fixed;right:16px;bottom:16px;background:#18232d;color:#fff;padding:10px 14px;border-radius:8px;font-size:12px;opacity:0;transition:.2s;z-index:80}
-.toast.show{opacity:1}
-.result-list{display:grid;gap:8px;margin-top:12px}
-.result{display:flex;justify-content:space-between;gap:12px;border:1px solid var(--line);padding:10px;border-radius:8px}
-.model-row{display:grid;grid-template-columns:1fr auto;gap:10px;align-items:center;border:1px solid var(--line);padding:8px 10px;border-radius:8px;margin-bottom:6px}
-.pill{font-size:10px;font-weight:800;padding:4px 7px;border-radius:20px;background:var(--blue2);color:var(--blue)}
-.empty{padding:30px;text-align:center;color:var(--muted);font-size:12px}
-footer{background:#fff;border-top:1px solid var(--line);padding:18px 0;color:var(--muted);font-size:10px;text-align:center}
-@media(max-width:900px){.cards{grid-template-columns:repeat(2,1fr)}.nav{display:none}}
-@media(max-width:600px){.cards{grid-template-columns:1fr}}
+:root{
+  --accent:#2868d7; --accent-dark:#1d4fa3; --bg:#f4f6f8; --card:#fff;
+  --text:#1f2937; --muted:#6b7280; --border:#e5e7eb; --danger:#dc2626;
+  --success:#16a34a; --radius:14px; --shadow:0 4px 20px rgba(0,0,0,.07);
+}
+*{box-sizing:border-box;margin:0;padding:0}
+body{font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;background:var(--bg);color:var(--text);line-height:1.55;min-height:100vh}
+a{color:var(--accent);text-decoration:none}
+a:hover{text-decoration:underline}
+header.site-header{background:var(--card);border-bottom:1px solid var(--border);position:sticky;top:0;z-index:50;box-shadow:0 2px 8px rgba(0,0,0,.04)}
+.header-inner{max-width:1200px;margin:0 auto;padding:14px 20px;display:flex;align-items:center;gap:18px;flex-wrap:wrap}
+.brand{font-weight:800;font-size:1.15rem;color:var(--accent);white-space:nowrap}
+.brand span{color:var(--text)}
+nav.main-nav{display:flex;gap:6px;flex-wrap:wrap;flex:1}
+nav.main-nav a{padding:7px 12px;border-radius:9px;font-size:.92rem;color:var(--text);font-weight:500}
+nav.main-nav a:hover,nav.main-nav a.active{background:#e8f0fe;color:var(--accent);text-decoration:none}
+.header-actions{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.btn{display:inline-flex;align-items:center;justify-content:center;gap:6px;border:none;cursor:pointer;font:inherit;font-weight:600;padding:9px 16px;border-radius:10px;background:var(--accent);color:#fff;transition:.15s;font-size:.92rem}
+.btn:hover{background:var(--accent-dark);text-decoration:none}
+.btn.secondary{background:#eef2f7;color:var(--text)}
+.btn.secondary:hover{background:#e2e8f0}
+.btn.danger{background:var(--danger)}
+.btn.danger:hover{background:#b91c1c}
+.btn.small{padding:5px 11px;font-size:.82rem;border-radius:8px}
+.btn:disabled{opacity:.5;cursor:not-allowed}
+main{max-width:1200px;margin:0 auto;padding:26px 20px 60px}
+h1{font-size:1.9rem;line-height:1.25;margin-bottom:8px}
+h2{font-size:1.35rem;margin:22px 0 12px}
+h3{font-size:1.05rem;margin-bottom:6px}
+.subtitle{color:var(--muted);margin-bottom:22px;max-width:760px}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(290px,1fr));gap:18px}
+.card{background:var(--card);border:1px solid var(--border);border-radius:var(--radius);box-shadow:var(--shadow);padding:18px;display:flex;flex-direction:column;gap:8px}
+.card .emoji{font-size:1.8rem}
+.card h3{display:flex;align-items:center;gap:8px;font-size:1.1rem}
+.badge{display:inline-block;padding:2px 9px;border-radius:999px;font-size:.72rem;font-weight:700;background:#e8f0fe;color:var(--accent);text-transform:uppercase;letter-spacing:.03em}
+.badge.rayon{background:#fef3c7;color:#b45309}
+.card .meta{font-size:.84rem;color:var(--muted)}
+.card .fact{font-size:.92rem;flex:1}
+.card-actions{display:flex;gap:8px;margin-top:auto;padding-top:8px}
+.stats-row{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:16px;margin:22px 0}
+.stat{background:var(--card);border:1px solid var(--border);border-radius:var(--radius);padding:18px;text-align:center;box-shadow:var(--shadow)}
+.stat .num{font-size:1.7rem;font-weight:800;color:var(--accent)}
+.stat .lbl{font-size:.84rem;color:var(--muted)}
+.toolbar{display:flex;gap:12px;flex-wrap:wrap;align-items:center;margin-bottom:18px;background:var(--card);padding:14px;border-radius:var(--radius);border:1px solid var(--border);box-shadow:var(--shadow)}
+.toolbar label{font-size:.86rem;font-weight:600;color:var(--muted)}
+select,input[type=text],input[type=email],input[type=password],input[type=number]{padding:9px 12px;border:1px solid var(--border);border-radius:9px;font:inherit;background:#fff;color:var(--text);width:100%}
+select:focus,input:focus{outline:2px solid var(--accent);border-color:transparent}
+.field{margin-bottom:14px}
+.field label{display:block;font-weight:600;margin-bottom:5px;font-size:.9rem}
+.field .err{color:var(--danger);font-size:.82rem;margin-top:4px;min-height:1em}
+.form-card{background:var(--card);border:1px solid var(--border);border-radius:var(--radius);box-shadow:var(--shadow);padding:26px;max-width:440px;margin:20px auto}
+.form-card h2{margin-top:0}
+.captcha-box{display:flex;align-items:center;gap:12px;background:#eef2f7;border-radius:10px;padding:10px 14px;margin-bottom:14px;font-weight:700;letter-spacing:.05em}
+.quiz-card{background:var(--card);border:1px solid var(--border);border-radius:var(--radius);box-shadow:var(--shadow);padding:28px;max-width:820px;margin:0 auto}
+.quiz-fact{font-size:1.2rem;font-weight:600;margin:14px 0 22px;line-height:1.5}
+.quiz-options{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-bottom:16px}
+.quiz-opt{padding:15px;border:2px solid var(--border);border-radius:12px;background:#fff;cursor:pointer;font:inherit;font-weight:600;text-align:left;transition:.12s}
+.quiz-opt:hover:not(:disabled){border-color:var(--accent);background:#f5f8ff}
+.quiz-opt.correct{border-color:var(--success);background:#f0fdf4;color:#166534}
+.quiz-opt.wrong{border-color:var(--danger);background:#fef2f2;color:#991b1b}
+.quiz-opt:disabled{cursor:default}
+.progress{height:9px;background:#e5e7eb;border-radius:999px;overflow:hidden;margin:10px 0}
+.progress > div{height:100%;background:var(--accent);transition:width .3s}
+.quiz-header{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px}
+.explanation{margin-top:14px;padding:12px 14px;border-radius:10px;font-size:.95rem}
+.explanation.ok{background:#f0fdf4;color:#166534}
+.explanation.no{background:#fef2f2;color:#991b1b}
+.result-box{text-align:center;padding:30px}
+.result-box .big{font-size:2.6rem;font-weight:800;color:var(--accent)}
+.toast-wrap{position:fixed;bottom:20px;right:20px;display:flex;flex-direction:column;gap:10px;z-index:999}
+.toast{background:#1f2937;color:#fff;padding:12px 18px;border-radius:10px;box-shadow:0 8px 24px rgba(0,0,0,.25);font-size:.9rem;animation:slidein .25s ease;max-width:340px}
+.toast.ok{background:#166534}.toast.err{background:#991b1b}
+@keyframes slidein{from{transform:translateX(40px);opacity:0}to{transform:none;opacity:1}}
+table{width:100%;border-collapse:collapse;background:var(--card);border-radius:var(--radius);overflow:hidden;box-shadow:var(--shadow);font-size:.9rem}
+th,td{padding:11px 13px;text-align:left;border-bottom:1px solid var(--border);vertical-align:middle}
+th{background:#f8fafc;font-weight:700;font-size:.8rem;text-transform:uppercase;letter-spacing:.03em;color:var(--muted)}
+tr:last-child td{border-bottom:none}
+.empty{text-align:center;color:var(--muted);padding:34px;background:var(--card);border-radius:var(--radius);border:1px dashed var(--border)}
+.hidden{display:none!important}
+.search-row{display:flex;gap:10px;margin-bottom:18px;flex-wrap:wrap}
+.search-row input{flex:1;min-width:200px}
+@media (max-width:900px){
+  .header-inner{padding:12px 14px}
+  nav.main-nav{order:3;width:100%;overflow-x:auto;flex-wrap:nowrap;padding-bottom:4px}
+  nav.main-nav a{white-space:nowrap}
+  h1{font-size:1.5rem}
+  .quiz-options{grid-template-columns:1fr}
+  main{padding:18px 14px 40px}
+}
+@media (max-width:600px){
+  .grid{grid-template-columns:1fr}
+  .stats-row{grid-template-columns:1fr}
+  h1{font-size:1.3rem}
+  .quiz-card,.form-card{padding:18px}
+  table{font-size:.8rem}
+  th,td{padding:8px}
+}
 </style>
 </head>
-<body data-csrf="{{ csrf }}">
-
-<header class="topbar">
- <div class="topinner">
-  <a class="brand" href="#home">ТВЕРСКОЙ <span>АВТОПАРК</span></a>
-  <nav class="nav" id="desktopNav">
-   <button data-route="home" class="active">Главная</button>
-   <button data-route="fleet">Автопарк</button>
-   <button data-route="brands">Марки</button>
-   <button data-route="age">Возраст</button>
-   <button data-route="regions">Регионы</button>
-   <button data-route="dynamics">Динамика</button>
-   <button data-route="search">Поиск</button>
-   <button data-route="favorites">Избранное</button>
-   <button data-route="account">Кабинет</button>
-   <button data-route="admin" id="adminNavBtn" hidden>Админка</button>
-  </nav>
-  <div style="display:flex;gap:8px;align-items:center">
-   <span class="pill" id="userChip">Гость</span>
-   <button class="btn small primary" id="accountBtn">Войти</button>
-   <button class="btn small danger" id="logoutBtn" hidden>Выйти</button>
+<body>
+<header class="site-header">
+  <div class="header-inner">
+    <a href="#home" class="brand">Тверская&nbsp;область <span>· 36×36</span></a>
+    <nav class="main-nav" id="mainNav">
+      <a href="#home" data-route="home">Главная</a>
+      <a href="#municipalities" data-route="municipalities">Муниципалитеты</a>
+      <a href="#quiz" data-route="quiz">Квиз</a>
+      <a href="#search" data-route="search">Поиск</a>
+      <a href="#favorites" data-route="favorites">Избранное</a>
+      <a href="#account" data-route="account" id="navAccount" class="hidden">Профиль</a>
+      <a href="#admin" data-route="admin" id="navAdmin" class="hidden">Админка</a>
+    </nav>
+    <div class="header-actions" id="headerActions"></div>
   </div>
- </div>
 </header>
 
-<main class="container">
-
-<section class="page active" id="page-home">
-  <h1>Тверская область в цифрах</h1>
-  <div class="cards" id="homeMetrics"></div>
-  <div class="panel"><div class="panel-title">Наличие автомобилей по годам</div>
-    <table><thead><tr><th>Год</th><th>Всего</th><th>Легковые</th><th>Грузовые</th><th>Автобусы</th></tr></thead>
-    <tbody id="homeTable"></tbody></table>
-  </div>
-</section>
-
-<section class="page" id="page-fleet">
-  <h2>Автомобильный парк</h2>
-  <div class="cards" id="fleetMetrics"></div>
-</section>
-
-<section class="page" id="page-brands">
-  <h2>Марки и модели</h2>
-  <div class="panel"><div class="panel-title">Популярные марки</div><div id="brandsList"></div></div>
-  <div class="panel"><div class="panel-title">Популярные модели</div><div id="modelsList"></div></div>
-</section>
-
-<section class="page" id="page-age">
-  <h2>Возраст автомобилей</h2>
-  <div class="cards">
-    <div class="card"><div class="metric-label">Средний возраст</div><div class="metric">11,6 лет</div><div class="metric-note">2019</div></div>
-    <div class="card"><div class="metric-label">Типичное авто с пробегом</div><div class="metric">≈14 лет</div><div class="metric-note">2026</div></div>
-    <div class="card"><div class="metric-label">Пик автомобилизации</div><div class="metric">402 / 1000</div><div class="metric-note">2017</div></div>
-    <div class="card"><div class="metric-label">Рост за 20 лет</div><div class="metric">×3,5</div><div class="metric-note">2000→2022</div></div>
-  </div>
-</section>
-
-<section class="page" id="page-regions">
-  <h2>Сравнение регионов</h2>
-  <div class="cards">
-    <div class="card"><div class="metric-label">Тверская обл. (2024)</div><div class="metric">417</div></div>
-    <div class="card"><div class="metric-label">РФ (2021)</div><div class="metric">327,6</div></div>
-    <div class="card"><div class="metric-label">Место</div><div class="metric">14-е</div></div>
-    <div class="card"><div class="metric-label">Рост за год</div><div class="metric">+7</div></div>
-  </div>
-</section>
-
-<section class="page" id="page-dynamics">
-  <h2>Динамика</h2>
-  <div class="panel"><table><thead><tr><th>Год</th><th>Всего</th><th>Источник</th></tr></thead>
-  <tbody id="dynamicsTable"></tbody></table></div>
-</section>
-
-<section class="page" id="page-search">
-  <h2>Поиск</h2>
-  <div class="panel">
-    <form id="searchForm" method="post" action="/api/search">
-      <input type="hidden" name="_csrf" value="{{ csrf }}">
-      <label class="field-label" for="searchInput">Запрос</label>
-      <div style="display:flex;gap:8px">
-        <input class="field" id="searchInput" name="q" required>
-        <button class="btn primary" type="submit">Найти</button>
-      </div>
-    </form>
-    <div id="searchResults"></div>
-  </div>
-</section>
-
-<section class="page" id="page-favorites">
-  <h2>Избранное</h2>
-  <div class="panel"><div id="favoritesList"></div></div>
-</section>
-
-<section class="page" id="page-account">
-  <h2>Кабинет</h2>
-  <div id="accountContent"></div>
-</section>
-
-<section class="page" id="page-admin">
-  <h2>Панель администратора</h2>
-  <div class="panel"><div class="panel-title">Пользователи</div>
-    <table><thead><tr><th>Email</th><th>Роль</th><th>Дата</th><th></th></tr></thead>
-    <tbody id="usersTable"></tbody></table>
-  </div>
-</section>
-
-<section class="page" id="page-notfound">
-  <div class="panel" style="text-align:center;padding:40px">
-    <h2>404 — раздел не найден</h2>
-    <a class="btn primary" href="#home" data-route="home">На главную</a>
-  </div>
-</section>
-
+<main id="app">
+  <div style="text-align:center;padding:60px 0;color:#6b7280">Загрузка…</div>
 </main>
 
-<footer>ТВЕРСКОЙ АВТОПАРК · Flask + SQLite · Данные со ссылками на источники</footer>
-<div class="toast" id="toast"></div>
-
-<div id="authGate">
-  <div class="auth-shell panel">
-    <div class="auth-tabs">
-      <button type="button" class="active" id="gateTabLogin">Вход</button>
-      <button type="button" id="gateTabRegister">Регистрация</button>
-    </div>
-    <div class="alert" id="gateAlert"></div>
-
-    <form id="gateLoginForm" method="post" action="/api/login" novalidate>
-      <input type="hidden" name="_csrf" value="{{ csrf }}">
-      <div class="form-group">
-        <label class="field-label" for="gateLoginEmail">Email</label>
-        <input class="field" type="email" id="gateLoginEmail" name="email" required autocomplete="username">
-      </div>
-      <div class="form-group">
-        <label class="field-label" for="gateLoginPassword">Пароль</label>
-        <input class="field" type="password" id="gateLoginPassword" name="password" required autocomplete="current-password">
-      </div>
-      <div class="form-group">
-        <div class="captcha-box">
-          <label class="field-label">Капча</label>
-          <div class="captcha-q">{{ captcha }}</div>
-          <input class="field" name="captcha" required inputmode="numeric" placeholder="Ответ">
-        </div>
-      </div>
-      <button class="btn primary" type="submit">Войти</button>
-      <div class="metric-note" style="margin-top:8px">Демо: admin@tver-auto.local / Admin123!</div>
-    </form>
-
-    <form id="gateRegisterForm" method="post" action="/api/register" style="display:none" novalidate>
-      <input type="hidden" name="_csrf" value="{{ csrf }}">
-      <div class="form-group">
-        <label class="field-label" for="gateRegEmail">Email</label>
-        <input class="field" type="email" id="gateRegEmail" name="email" required autocomplete="email">
-      </div>
-      <div class="form-group">
-        <label class="field-label" for="gateRegPassword">Пароль</label>
-        <input class="field" type="password" id="gateRegPassword" name="password" required autocomplete="new-password">
-        <div class="metric-note">≥8 символов, строчная+заглавная, цифра, спецсимвол</div>
-      </div>
-      <div class="form-group">
-        <label class="field-label" for="gateRegPassword2">Повторите пароль</label>
-        <input class="field" type="password" id="gateRegPassword2" name="password2" required>
-      </div>
-      <div class="form-group">
-        <div class="captcha-box">
-          <label class="field-label">Капча</label>
-          <div class="captcha-q">{{ captcha }}</div>
-          <input class="field" name="captcha" required inputmode="numeric" placeholder="Ответ">
-        </div>
-      </div>
-      <button class="btn primary" type="submit">Создать аккаунт</button>
-    </form>
-  </div>
-</div>
+<div class="toast-wrap" id="toastWrap"></div>
 
 <script>
+(function(){
 "use strict";
-const DATA = {
-  years: [
-    { year: 2000, total: 252359, source: "ГИБДД" },
-    { year: 2005, total: 298088, source: "ГИБДД" },
-    { year: 2010, total: 386132, source: "ГИБДД" },
-    { year: 2014, total: 563222, source: "ГИБДД" },
-    { year: 2015, total: 580523, cars: 522644, trucks: 48875, buses: 9004, source: "Тверьстат" },
-    { year: 2020, total: 586423, cars: 530300, trucks: 47967, buses: 8156, source: "Тверьстат" },
-    { year: 2024, total: 585355, cars: 531176, trucks: 46552, buses: 7627, source: "Тверьстат" }
-  ]
-};
-const $ = s => document.querySelector(s);
-const $$ = s => Array.from(document.querySelectorAll(s));
-const esc = s => String(s).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
-const fmt = n => new Intl.NumberFormat("ru-RU").format(n);
-const csrf = document.body.dataset.csrf || "";
 
-let currentUser = null;
-let favorites = new Set();
+/* ---------- CSRF & state ---------- */
+var CSRF = "{{ csrf_token }}";
+var STATE = { user: null, captcha: {{ captcha_a|default('null') }} };
 
-function toast(msg) {
-  const el = $("#toast");
-  el.textContent = msg;
-  el.classList.add("show");
-  clearTimeout(toast.t);
-  toast.t = setTimeout(() => el.classList.remove("show"), 2400);
+/* ---------- helpers ---------- */
+function esc(s){
+  if(s===null||s===undefined) return "";
+  return String(s)
+    .replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;")
+    .replace(/"/g,"&quot;").replace(/'/g,"&#039;");
 }
-
-async function api(path, opts = {}) {
-  const headers = { "X-CSRF-Token": csrf, "Accept": "application/json" };
-  if (opts.json) {
-    headers["Content-Type"] = "application/json";
-    opts.body = JSON.stringify(opts.json);
-    delete opts.json;
+function fmtNum(n){ return String(n).replace(/\B(?=(\d{3})+(?!\d))/g," "); }
+function $(sel,root){ return (root||document).querySelector(sel); }
+function toast(msg, type){
+  try{
+    var w = document.getElementById("toastWrap");
+    if(!w) return;
+    var t = document.createElement("div");
+    t.className = "toast " + (type||"");
+    t.textContent = msg;
+    w.appendChild(t);
+    setTimeout(function(){ try{ t.remove(); }catch(e){} }, 3600);
+  }catch(e){}
+}
+function api(url, opts){
+  opts = opts || {};
+  opts.headers = opts.headers || {};
+  if(opts.method && opts.method.toUpperCase() !== "GET"){
+    opts.headers["X-CSRF-Token"] = CSRF;
   }
-  const res = await fetch(path, { credentials: "same-origin", headers, ...opts });
-  let data = null;
-  try { data = await res.json(); } catch (_) {}
-  if (!res.ok) throw new Error((data && data.error) || res.statusText);
-  return data;
+  opts.credentials = "same-origin";
+  return fetch(url, opts).then(function(r){
+    return r.text().then(function(txt){
+      var data = null;
+      try{ data = txt ? JSON.parse(txt) : null; }catch(e){ data = { raw: txt }; }
+      if(!r.ok){
+        var msg = (data && (data.error || data.message)) || ("HTTP " + r.status);
+        var err = new Error(msg); err.status = r.status; err.data = data; throw err;
+      }
+      return data;
+    });
+  });
 }
 
-function renderMetrics(target, year) {
-  const d = DATA.years.find(x => x.year === year) || DATA.years[DATA.years.length - 1];
-  const items = [
-    ["Автотранспорт — всего", d.total, "единиц"],
-    ["Легковые", d.cars || 0, ((d.cars || 0) / d.total * 100).toFixed(1) + "%"],
-    ["Грузовые", d.trucks || 0, ((d.trucks || 0) / d.total * 100).toFixed(1) + "%"],
-    ["Автобусы", d.buses || 0, ((d.buses || 0) / d.total * 100).toFixed(1) + "%"]
-  ];
-  target.innerHTML = items.map(x =>
-    `<div class="card"><div class="metric-label">${esc(x[0])}</div>
-     <div class="metric">${fmt(x[1])}</div><div class="metric-note">${esc(x[2])}</div></div>`).join("");
-}
-
-function renderTables() {
-  const rows = DATA.years.map(d => `<tr>
-    <td>${d.year}</td><td>${fmt(d.total)}</td>
-    <td>${d.cars ? fmt(d.cars) : "—"}</td>
-    <td>${d.trucks ? fmt(d.trucks) : "—"}</td>
-    <td>${d.buses ? fmt(d.buses) : "—"}</td></tr>`).join("");
-  const ht = $("#homeTable"); if (ht) ht.innerHTML = rows;
-  const dt = $("#dynamicsTable"); if (dt) dt.innerHTML = DATA.years.map(d =>
-    `<tr><td>${d.year}</td><td>${fmt(d.total)}</td><td>${esc(d.source)}</td></tr>`).join("");
-}
-
-function renderBrands() {
-  const bl = $("#brandsList");
-  if (bl) bl.innerHTML = ["LADA", "Renault", "Volkswagen", "Hyundai", "Ford"]
-    .map((n, i) => `<div class="model-row"><div><b>${i + 1}. ${esc(n)}</b></div><span class="pill">Топ</span></div>`).join("");
-  const ml = $("#modelsList");
-  if (ml) ml.innerHTML = ["Renault Logan", "Ford Focus", "LADA Granta", "LADA 2114", "Hyundai Solaris"]
-    .map(n => `<div class="model-row"><div><b>${esc(n)}</b></div><span class="pill">Топ</span></div>`).join("");
-}
-
-const ALLOWED = ["home","fleet","brands","age","regions","dynamics","search","favorites","account","admin","notfound"];
-
-function navigate(route) {
-  if (ALLOWED.indexOf(route) === -1) route = "notfound";
-  if ((route === "favorites" || route === "admin") && !currentUser) {
-    route = "account"; toast("Войдите, чтобы открыть раздел");
+/* ---------- toast render helpers ---------- */
+function municipalityCard(m, opts){
+  opts = opts || {};
+  var isFav = STATE.favorites && STATE.favorites.indexOf(m.id) !== -1;
+  var typeClass = m.type === "муниципальный район" ? "rayon" : "";
+  var html = '<div class="card">';
+  html += '<div class="emoji">' + esc(m.emoji) + '</div>';
+  html += '<h3>' + esc(m.name) + ' <span class="badge ' + typeClass + '">' + esc(m.type) + '</span></h3>';
+  html += '<div class="meta">📍 ' + esc(m.center) + ' · 👥 ' + fmtNum(m.population) + ' чел. (' + esc(m.year) + ')</div>';
+  html += '<div class="fact">' + esc(m.fact) + '</div>';
+  html += '<div class="card-actions">';
+  html += '<button class="btn secondary small" data-open="' + m.id + '">Открыть</button>';
+  if(opts.showFavButton !== false){
+    html += '<button class="btn small ' + (isFav?'':'secondary') + '" data-fav="' + m.id + '">' + (isFav?'★ В избранном':'☆ В избранное') + '</button>';
   }
-  if (route === "admin" && (!currentUser || currentUser.role !== "admin")) {
-    route = "home"; toast("Доступ только для администратора");
+  if(opts.showRemove){
+    html += '<button class="btn danger small" data-removefav="' + m.id + '">Удалить</button>';
   }
-  $$(".page").forEach(p => p.classList.toggle("active", p.id === "page-" + route));
-  $$("[data-route]").forEach(b => b.classList.toggle("active", b.dataset.route === route));
-  if (location.hash !== "#" + route) history.pushState(null, "", "#" + route);
-  render(route);
-  window.scrollTo({ top: 0 });
+  html += '</div></div>';
+  return html;
 }
 
-function render(route) {
-  if (route === "home") { renderMetrics($("#homeMetrics"), 2024); renderTables(); }
-  if (route === "fleet") renderMetrics($("#fleetMetrics"), 2024);
-  if (route === "brands") renderBrands();
-  if (route === "dynamics") renderTables();
-  if (route === "favorites") renderFavorites();
-  if (route === "account") renderAccount();
-  if (route === "admin") renderAdmin();
+/* ---------- router ---------- */
+var routes = {};
+function registerRoute(name, fn){ routes[name] = fn; }
+
+function parseHash(){
+  var h = (location.hash || "#home").replace(/^#/,"");
+  if(!h) h = "home";
+  return h;
 }
 
-function setAuthUI() {
-  $("#userChip").textContent = currentUser ? currentUser.email : "Гость";
-  $("#accountBtn").hidden = !!currentUser;
-  $("#logoutBtn").hidden = !currentUser;
-  const adminBtn = $("#adminNavBtn");
-  if (adminBtn) adminBtn.hidden = !currentUser || currentUser.role !== "admin";
-  $("#authGate").style.display = currentUser ? "none" : "block";
-}
-
-async function loadMe() {
-  try { const d = await api("/api/me"); currentUser = d.user; }
-  catch (_) { currentUser = null; }
-  setAuthUI();
-  if (currentUser) {
-    try { const f = await api("/api/favorites"); favorites = new Set(f.items); }
-    catch (_) { favorites = new Set(); }
-  } else { favorites = new Set(); }
-}
-
-async function loadCaptcha() {
-  try {
-    const r = await fetch("/", { credentials: "same-origin" });
-    const html = await r.text();
-    const m = html.match(/<div class="captcha-q">([^<]+)<\/div>/);
-    const token = html.match(/name="_csrf" value="([^"]+)"/);
-    if (m) $$(".captcha-q").forEach(e => e.textContent = m[1]);
-    if (token) $$('input[name="_csrf"]').forEach(e => e.value = token[1]);
-  } catch (_) {}
-}
-
-function showAlert(msg, type) {
-  const el = $("#gateAlert");
-  el.textContent = msg;
-  el.className = "alert show " + (type || "error");
-}
-
-$("#gateTabLogin").onclick = () => {
-  $("#gateLoginForm").style.display = "block";
-  $("#gateRegisterForm").style.display = "none";
-  $("#gateTabLogin").classList.add("active");
-  $("#gateTabRegister").classList.remove("active");
-};
-$("#gateTabRegister").onclick = () => {
-  $("#gateLoginForm").style.display = "none";
-  $("#gateRegisterForm").style.display = "block";
-  $("#gateTabRegister").classList.add("active");
-  $("#gateTabLogin").classList.remove("active");
-};
-
-$("#gateLoginForm").onsubmit = async (e) => {
-  e.preventDefault();
-  const fd = new FormData(e.currentTarget);
-  try {
-    await api("/api/login", { method: "POST", body: fd });
-    toast("Вход выполнен");
-    await loadMe();
-    navigate("home");
-  } catch (err) { showAlert(err.message); await loadCaptcha(); }
-};
-
-$("#gateRegisterForm").onsubmit = async (e) => {
-  e.preventDefault();
-  const fd = new FormData(e.currentTarget);
-  try {
-    await api("/api/register", { method: "POST", body: fd });
-    showAlert("Регистрация успешна", "success");
-    await loadMe();
-    navigate("home");
-  } catch (err) { showAlert(err.message); await loadCaptcha(); }
-};
-
-$("#logoutBtn").onclick = async () => {
-  try { await api("/api/logout", { method: "POST" }); } catch (_) {}
-  currentUser = null; favorites = new Set();
-  setAuthUI(); toast("Вы вышли"); navigate("home");
-};
-
-$("#accountBtn").onclick = () => { $("#authGate").scrollIntoView({ behavior: "smooth" }); };
-
-async function renderFavorites() {
-  const el = $("#favoritesList");
-  if (!currentUser) {
-    el.innerHTML = '<div class="empty">Войдите, чтобы увидеть избранное</div>';
-    return;
-  }
-  const ids = Array.from(favorites);
-  if (!ids.length) {
-    el.innerHTML = '<div class="empty">Пока пусто. Добавьте элементы из поиска.</div>';
-    return;
-  }
-  el.innerHTML = ids.map(id =>
-    `<div class="result"><div><b>${esc(id)}</b></div>
-     <button class="btn small danger" data-unfav="${esc(id)}">Удалить</button></div>`).join("");
-}
-
-document.addEventListener("click", async (e) => {
-  const unfav = e.target.closest("[data-unfav]");
-  if (unfav) {
-    try {
-      await api("/api/favorites/" + encodeURIComponent(unfav.dataset.unfav), { method: "DELETE" });
-      favorites.delete(unfav.dataset.unfav);
-      renderFavorites(); toast("Удалено");
-    } catch (err) { toast(err.message); }
-    return;
-  }
-  const fav = e.target.closest("[data-fav]");
-  if (fav) {
-    try {
-      await api("/api/favorites", { method: "POST",
-        body: new URLSearchParams({ id: fav.dataset.fav }) });
-      favorites.add(fav.dataset.fav); toast("Добавлено");
-      if ($("#page-favorites").classList.contains("active")) renderFavorites();
-    } catch (err) { toast(err.message); }
-    return;
-  }
-  const go = e.target.closest("[data-go]");
-  if (go) { navigate(go.dataset.go); return; }
-  const route = e.target.closest("[data-route]");
-  if (route) { navigate(route.dataset.route); return; }
-  const del = e.target.closest("[data-del-user]");
-  if (del) {
-    if (!confirm("Удалить пользователя?")) return;
-    try {
-      await api("/api/admin/users/" + del.dataset.delUser, { method: "DELETE" });
-      toast("Удалён"); await renderAdmin();
-    } catch (err) { toast(err.message); }
-  }
-});
-
-function renderAccount() {
-  const el = $("#accountContent");
-  if (!currentUser) {
-    el.innerHTML = '<div class="panel"><div class="empty">Вы не авторизованы</div></div>';
-    return;
-  }
-  el.innerHTML = `<div class="panel">
-    <div class="panel-title">Профиль</div>
-    <p>Email: <b>${esc(currentUser.email)}</b></p>
-    <p>Роль: <b>${currentUser.role === "admin" ? "Администратор" : "Пользователь"}</b></p>
-    <button class="btn danger" id="logoutBtn2">Выйти</button></div>`;
-  const b = $("#logoutBtn2");
-  if (b) b.onclick = () => $("#logoutBtn").click();
-}
-
-async function renderAdmin() {
-  const el = $("#usersTable");
-  if (!currentUser || currentUser.role !== "admin") { navigate("home"); return; }
-  try {
-    const d = await api("/api/admin/users");
-    el.innerHTML = d.users.map(u =>
-      `<tr><td>${esc(u.email)}</td>
-       <td><select class="field" data-role-id="${u.id}" ${u.id === currentUser.id ? "disabled" : ""}>
-         <option value="user" ${u.role === "user" ? "selected" : ""}>user</option>
-         <option value="admin" ${u.role === "admin" ? "selected" : ""}>admin</option>
-       </select></td>
-       <td>${esc(u.created)}</td>
-       <td>${u.id === currentUser.id ? "—" :
-         `<button class="btn small danger" data-del-user="${u.id}">Удалить</button>`}</td></tr>`).join("");
-  } catch (err) {
-    el.innerHTML = `<tr><td colspan="4">${esc(err.message)}</td></tr>`;
-  }
-}
-
-document.addEventListener("change", async (e) => {
-  const sel = e.target.closest("[data-role-id]");
-  if (sel) {
-    try {
-      await api("/api/admin/users/" + sel.dataset.roleId,
-        { method: "PATCH", body: new URLSearchParams({ role: sel.value }) });
-      toast("Роль изменена");
-    } catch (err) { toast(err.message); await renderAdmin(); }
-  }
-});
-
-$("#searchForm").onsubmit = async (e) => {
-  e.preventDefault();
-  const q = $("#searchInput").value.trim();
-  const out = $("#searchResults");
-  if (!q) { out.innerHTML = ""; return; }
-  try {
-    const d = await api("/api/search?q=" + encodeURIComponent(q));
-    if (!d.results.length) {
-      out.innerHTML = '<div class="empty">Ничего не найдено</div>';
+function navigate(){
+  var route = parseHash();
+  if(!routes[route]){ route = "notfound"; }
+  // Protected routes
+  if(route === "favorites" || route === "account" || route === "admin"){
+    if(!STATE.user){
+      toast("Требуется авторизация", "err");
+      location.hash = "#login";
       return;
     }
-    out.innerHTML = `<div class="result-list">${d.results.map(r =>
-      `<div class="result">
-        <div><b>${esc(r.title)}</b><div class="metric-note">${esc(r.desc)}</div></div>
-        <div style="display:flex;gap:6px">
-          <button class="btn small" data-go="${esc(r.route)}">Открыть</button>
-          <button class="btn small ${favorites.has(r.id) ? "primary" : ""}" data-fav="${esc(r.id)}">
-            ${favorites.has(r.id) ? "★" : "☆"}</button>
-        </div></div>`).join("")}</div>`;
-  } catch (err) {
-    out.innerHTML = `<div class="empty">${esc(err.message)}</div>`;
+    if(route === "admin" && STATE.user.role !== "admin"){
+      toast("Недостаточно прав", "err");
+      location.hash = "#home";
+      return;
+    }
   }
-};
+  // highlight nav
+  try{
+    document.querySelectorAll("nav.main-nav a").forEach(function(a){
+      a.classList.toggle("active", a.getAttribute("data-route") === route);
+    });
+  }catch(e){}
+  try{ routes[route](); }
+  catch(err){ console.error(err); renderError(err); }
+}
 
-window.addEventListener("hashchange", () => {
-  const r = (location.hash || "#home").slice(1);
-  navigate(ALLOWED.indexOf(r) !== -1 ? r : "notfound");
+function renderError(err){
+  document.getElementById("app").innerHTML =
+    '<div class="empty"><h2>Ошибка</h2><p>' + esc(err.message||"Неизвестная ошибка") + '</p>' +
+    '<p><a href="#home" class="btn">На главную</a></p></div>';
+}
+
+/* ---------- header ---------- */
+function renderHeader(){
+  var actions = document.getElementById("headerActions");
+  if(!actions) return;
+  if(STATE.user){
+    var html = '<span style="font-size:.85rem;color:#6b7280">' + esc(STATE.user.email) + '</span>';
+    html += '<button class="btn secondary small" id="btnLogout">Выйти</button>';
+    actions.innerHTML = html;
+    var lo = document.getElementById("btnLogout");
+    if(lo) lo.addEventListener("click", doLogout);
+    document.getElementById("navAccount").classList.remove("hidden");
+    if(STATE.user.role === "admin"){
+      document.getElementById("navAdmin").classList.remove("hidden");
+    } else {
+      document.getElementById("navAdmin").classList.add("hidden");
+    }
+  } else {
+    actions.innerHTML = '<a href="#login" class="btn secondary small">Войти</a>' +
+                        '<a href="#register" class="btn small">Регистрация</a>';
+    document.getElementById("navAccount").classList.add("hidden");
+    document.getElementById("navAdmin").classList.add("hidden");
+  }
+}
+
+function doLogout(){
+  api("/api/logout", {method:"POST"}).then(function(){
+    STATE.user = null; STATE.favorites = [];
+    renderHeader();
+    toast("Вы вышли из системы", "ok");
+    location.hash = "#home";
+    navigate();
+  }).catch(function(e){ toast(e.message, "err"); });
+}
+
+/* ---------- views ---------- */
+registerRoute("home", function(){
+  var app = document.getElementById("app");
+  var totalPop = 0, okrug = 0, rayon = 0;
+  MUNICIPALITIES.forEach(function(m){
+    totalPop += m.population;
+    if(m.type === "городской округ") okrug++; else rayon++;
+  });
+  var shuffled = MUNICIPALITIES.slice().sort(function(){ return Math.random() - 0.5; }).slice(0, 6);
+  var html = '<h1>Тверская область: 36 муниципалитетов — 36 фактов</h1>';
+  html += '<p class="subtitle">Интерактивный квиз-путеводитель по городам и районам Тверской области. Узнайте интересные факты и проверьте свои знания!</p>';
+  html += '<div class="stats-row">';
+  html += '<div class="stat"><div class="num">' + MUNICIPALITIES.length + '</div><div class="lbl">муниципалитетов</div></div>';
+  html += '<div class="stat"><div class="num">' + okrug + '</div><div class="lbl">городских округов</div></div>';
+  html += '<div class="stat"><div class="num">' + rayon + '</div><div class="lbl">муниципальных районов</div></div>';
+  html += '<div class="stat"><div class="num">' + fmtNum(totalPop) + '</div><div class="lbl">суммарное население, чел.</div></div>';
+  html += '</div>';
+  html += '<div style="text-align:center;margin:24px 0"><a href="#quiz" class="btn" style="font-size:1.05rem;padding:13px 28px">🎯 Начать квиз</a></div>';
+  html += '<h2>Случайные муниципалитеты</h2>';
+  html += '<div class="grid">' + shuffled.map(function(m){ return municipalityCard(m); }).join("") + '</div>';
+  app.innerHTML = html;
+  bindCardButtons();
 });
 
-(async function init() {
-  await loadMe();
-  renderTables();
-  renderBrands();
-  renderMetrics($("#homeMetrics"), 2024);
-  const r = (location.hash || "#home").slice(1);
-  navigate(ALLOWED.indexOf(r) !== -1 ? r : "home");
+registerRoute("municipalities", function(){
+  var app = document.getElementById("app");
+  var typeFilter = "all", sortBy = "name";
+  function render(){
+    var list = MUNICIPALITIES.slice();
+    if(typeFilter === "okrug") list = list.filter(function(m){ return m.type === "городской округ"; });
+    if(typeFilter === "rayon") list = list.filter(function(m){ return m.type === "муниципальный район"; });
+    if(sortBy === "population") list.sort(function(a,b){ return b.population - a.population; });
+    else list.sort(function(a,b){ return a.name.localeCompare(b.name, "ru"); });
+    var html = '<h1>Муниципалитеты Тверской области</h1>';
+    html += '<p class="subtitle">Все 36 муниципалитетов с яркими фактами, населением и площадью.</p>';
+    html += '<div class="toolbar"><label>Тип:</label><select id="fType" style="width:auto">'
+      + '<option value="all"' + (typeFilter==="all"?" selected":"") + '>Все</option>'
+      + '<option value="okrug"' + (typeFilter==="okrug"?" selected":"") + '>Городские округа</option>'
+      + '<option value="rayon"' + (typeFilter==="rayon"?" selected":"") + '>Муниципальные районы</option>'
+      + '</select><label>Сортировка:</label><select id="fSort" style="width:auto">'
+      + '<option value="name"' + (sortBy==="name"?" selected":"") + '>По названию</option>'
+      + '<option value="population"' + (sortBy==="population"?" selected":"") + '>По населению</option>'
+      + '</select><span style="margin-left:auto;font-size:.85rem;color:#6b7280">Найдено: ' + list.length + '</span></div>';
+    html += '<div class="grid">' + list.map(function(m){ return municipalityCard(m); }).join("") + '</div>';
+    app.innerHTML = html;
+    document.getElementById("fType").addEventListener("change", function(e){ typeFilter = e.target.value; render(); });
+    document.getElementById("fSort").addEventListener("change", function(e){ sortBy = e.target.value; render(); });
+    bindCardButtons();
+  }
+  render();
+});
+
+registerRoute("quiz", function(){
+  var app = document.getElementById("app");
+  var quiz = { questions: [], idx: 0, score: 0, answered: false, finished: false };
+  function load(){
+    api("/api/quiz").then(function(data){
+      quiz.questions = data.questions || [];
+      quiz.idx = 0; quiz.score = 0; quiz.answered = false; quiz.finished = false;
+      if(quiz.questions.length === 0){ app.innerHTML = '<div class="empty">Не удалось загрузить вопросы</div>'; return; }
+      renderQuestion();
+    }).catch(function(e){
+      app.innerHTML = '<div class="empty">Ошибка: ' + esc(e.message) + '</div>';
+    });
+  }
+  function renderQuestion(){
+    var q = quiz.questions[quiz.idx];
+    if(!q){ renderResult(); return; }
+    var total = quiz.questions.length;
+    var html = '<h1>Квиз: угадай муниципалитет по факту</h1>';
+    html += '<div class="quiz-card">';
+    html += '<div class="quiz-header"><span>Вопрос ' + (quiz.idx+1) + ' из ' + total + '</span><span>Счёт: <b>' + quiz.score + '</b></span></div>';
+    html += '<div class="progress"><div style="width:' + Math.round((quiz.idx/total)*100) + '%"></div></div>';
+    html += '<div class="quiz-fact">' + esc(q.fact) + '</div>';
+    html += '<div class="quiz-options" id="quizOpts">';
+    q.options.forEach(function(opt, i){
+      html += '<button class="quiz-opt" data-answer="' + opt.id + '">' + esc(opt.name) + '</button>';
+    });
+    html += '</div>';
+    html += '<div id="quizFeedback"></div>';
+    html += '</div>';
+    app.innerHTML = html;
+    document.querySelectorAll("#quizOpts .quiz-opt").forEach(function(btn){
+      btn.addEventListener("click", function(){
+        if(quiz.answered) return;
+        quiz.answered = true;
+        var answer = parseInt(btn.getAttribute("data-answer"), 10);
+        api("/api/quiz/check", {
+          method: "POST",
+          headers: {"Content-Type":"application/json"},
+          body: JSON.stringify({id: q.id, answer: answer})
+        }).then(function(res){
+          var feedback = document.getElementById("quizFeedback");
+          var opts = document.querySelectorAll("#quizOpts .quiz-opt");
+          opts.forEach(function(b){
+            b.disabled = true;
+            var aid = parseInt(b.getAttribute("data-answer"), 10);
+            if(aid === res.correct_id) b.classList.add("correct");
+            else if(aid === answer && !res.correct) b.classList.add("wrong");
+          });
+          if(res.correct){ quiz.score++; }
+          feedback.innerHTML = '<div class="explanation ' + (res.correct?"ok":"no") + '"><b>' +
+            (res.correct?"Верно!":"Неверно.") + '</b> ' + esc(res.explanation) + '</div>' +
+            '<div style="text-align:right;margin-top:14px"><button class="btn" id="nextQ">' +
+            (quiz.idx+1 < quiz.questions.length ? "Следующий вопрос →" : "Показать результат") + '</button></div>';
+          document.getElementById("nextQ").addEventListener("click", function(){
+            quiz.idx++; quiz.answered = false;
+            if(quiz.idx >= quiz.questions.length) renderResult();
+            else renderQuestion();
+          });
+        }).catch(function(e){ toast(e.message, "err"); });
+      });
+    });
+  }
+  function renderResult(){
+    var total = quiz.questions.length;
+    var html = '<div class="quiz-card result-box">';
+    html += '<h1>Результат квиза</h1>';
+    html += '<div class="big">' + quiz.score + ' / ' + total + '</div>';
+    html += '<p style="margin:12px 0;color:#6b7280">' + (quiz.score === total ? "Отлично! Вы знаток Тверской области!" : quiz.score >= total/2 ? "Хороший результат!" : "Попробуйте ещё раз!") + '</p>';
+    html += '<button class="btn" id="restartQuiz" style="margin-top:10px">Пройти ещё раз</button>';
+    html += '</div>';
+    app.innerHTML = html;
+    document.getElementById("restartQuiz").addEventListener("click", load);
+  }
+  load();
+});
+
+registerRoute("favorites", function(){
+  var app = document.getElementById("app");
+  api("/api/favorites").then(function(data){
+    var ids = data.items || [];
+    var list = ids.map(function(id){ return MUNICIPALITIES_BY_ID[id]; }).filter(Boolean);
+    var html = '<h1>Избранные муниципалитеты</h1>';
+    if(list.length === 0){
+      html += '<div class="empty"><p>У вас пока нет избранных муниципалитетов.</p><p style="margin-top:10px"><a href="#municipalities" class="btn">Перейти к каталогу</a></p></div>';
+    } else {
+      html += '<div class="grid">' + list.map(function(m){ return municipalityCard(m, {showRemove:true, showFavButton:false}); }).join("") + '</div>';
+    }
+    app.innerHTML = html;
+    bindCardButtons();
+  }).catch(function(e){
+    if(e.status === 401){ location.hash = "#login"; return; }
+    app.innerHTML = '<div class="empty">Ошибка: ' + esc(e.message) + '</div>';
+  });
+});
+
+registerRoute("search", function(){
+  var app = document.getElementById("app");
+  var html = '<h1>Поиск по муниципалитетам и фактам</h1>';
+  html += '<form id="searchForm" class="search-row" method="post" action="/api/search">';
+  html += '<input type="hidden" name="_csrf" value="' + esc(CSRF) + '">';
+  html += '<input type="text" name="q" id="searchInput" placeholder="Введите название, факт или ключевое слово…" required>';
+  html += '<button type="submit" class="btn">Найти</button>';
+  html += '</form>';
+  html += '<div id="searchResults"></div>';
+  app.innerHTML = html;
+  var form = document.getElementById("searchForm");
+  form.addEventListener("submit", function(e){
+    e.preventDefault();
+    var q = document.getElementById("searchInput").value.trim();
+    var results = document.getElementById("searchResults");
+    if(!q){ results.innerHTML = '<div class="empty">Введите поисковый запрос</div>'; return; }
+    api("/api/search?q=" + encodeURIComponent(q)).then(function(data){
+      var items = data.results || [];
+      if(items.length === 0){ results.innerHTML = '<div class="empty">Ничего не найдено по запросу «' + esc(q) + '»</div>'; return; }
+      results.innerHTML = '<div class="grid">' + items.map(function(m){ return municipalityCard(m); }).join("") + '</div>';
+      bindCardButtons();
+    }).catch(function(e){ results.innerHTML = '<div class="empty">Ошибка: ' + esc(e.message) + '</div>'; });
+  });
+});
+
+registerRoute("account", function(){
+  var app = document.getElementById("app");
+  var u = STATE.user;
+  if(!u){ location.hash = "#login"; return; }
+  var html = '<h1>Профиль пользователя</h1>';
+  html += '<div class="form-card" style="max-width:520px">';
+  html += '<p><b>Email:</b> ' + esc(u.email) + '</p>';
+  html += '<p><b>Роль:</b> ' + (u.role === "admin" ? "Администратор" : "Пользователь") + '</p>';
+  html += '<p><b>Дата регистрации:</b> ' + esc(u.created || "—") + '</p>';
+  html += '<div style="display:flex;gap:10px;margin-top:20px;flex-wrap:wrap">';
+  html += '<a href="#favorites" class="btn secondary">Моё избранное</a>';
+  html += '<button class="btn danger" id="btnLogout2">Выйти</button>';
+  html += '</div></div>';
+  app.innerHTML = html;
+  var b = document.getElementById("btnLogout2");
+  if(b) b.addEventListener("click", doLogout);
+});
+
+registerRoute("login", function(){
+  var app = document.getElementById("app");
+  var html = '<div class="form-card"><h2>Вход</h2>';
+  html += '<form method="post" id="loginForm">';
+  html += '<input type="hidden" name="_csrf" value="' + esc(CSRF) + '">';
+  html += '<div class="field"><label for="email">Email</label><input type="email" name="email" id="email" required placeholder="you@example.com"></div>';
+  html += '<div class="field"><label for="password">Пароль</label><input type="password" name="password" id="password" required></div>';
+  html += '<div class="field"><label for="captcha">Капча</label><div class="captcha-box">' +
+          '{{ captcha_a }} + {{ captcha_b }} = ?</div><input type="number" name="captcha" id="captcha" required></div>';
+  html += '<div class="field"><div class="err" id="loginErr"></div></div>';
+  html += '<button type="submit" class="btn" style="width:100%">Войти</button>';
+  html += '</form>';
+  html += '<p style="margin-top:14px;text-align:center;font-size:.9rem">Нет аккаунта? <a href="#register">Зарегистрироваться</a></p>';
+  html += '<p style="margin-top:8px;text-align:center;font-size:.82rem;color:#6b7280">Демо-админ: admin@tver-auto.local / Admin123!</p>';
+  html += '</div>';
+  app.innerHTML = html;
+  document.getElementById("loginForm").addEventListener("submit", function(e){
+    e.preventDefault();
+    var form = e.target;
+    var data = new FormData(form);
+    var err = document.getElementById("loginErr");
+    err.textContent = "";
+    api("/api/login", {
+      method:"POST",
+      body: data
+    }).then(function(){
+      return refreshMe();
+    }).then(function(){
+      toast("Добро пожаловать!", "ok");
+      location.hash = "#home";
+      navigate();
+    }).catch(function(e){
+      err.textContent = e.message || "Ошибка входа";
+      toast(e.message, "err");
+    });
+  });
+});
+
+registerRoute("register", function(){
+  var app = document.getElementById("app");
+  var html = '<div class="form-card"><h2>Регистрация</h2>';
+  html += '<form method="post" id="regForm">';
+  html += '<input type="hidden" name="_csrf" value="' + esc(CSRF) + '">';
+  html += '<div class="field"><label for="remail">Email</label><input type="email" name="email" id="remail" required placeholder="you@example.com"></div>';
+  html += '<div class="field"><label for="rpass">Пароль</label><input type="password" name="password" id="rpass" required placeholder="Мин. 8 символов, A-Z, a-z, 0-9, спецсимвол"></div>';
+  html += '<div class="field"><label for="rpass2">Повторите пароль</label><input type="password" name="password2" id="rpass2" required></div>';
+  html += '<div class="field"><label for="rcaptcha">Капча</label><div class="captcha-box">' +
+          '{{ captcha_a }} + {{ captcha_b }} = ?</div><input type="number" name="captcha" id="rcaptcha" required></div>';
+  html += '<div class="field"><div class="err" id="regErr"></div></div>';
+  html += '<button type="submit" class="btn" style="width:100%">Создать аккаунт</button>';
+  html += '</form>';
+  html += '<p style="margin-top:14px;text-align:center;font-size:.9rem">Уже есть аккаунт? <a href="#login">Войти</a></p>';
+  html += '</div>';
+  app.innerHTML = html;
+  document.getElementById("regForm").addEventListener("submit", function(e){
+    e.preventDefault();
+    var form = e.target;
+    var data = new FormData(form);
+    var err = document.getElementById("regErr");
+    err.textContent = "";
+    if(data.get("password") !== data.get("password2")){
+      err.textContent = "Пароли не совпадают";
+      return;
+    }
+    api("/api/register", {method:"POST", body: data}).then(function(){
+      return refreshMe();
+    }).then(function(){
+      toast("Регистрация успешна!", "ok");
+      location.hash = "#home";
+      navigate();
+    }).catch(function(e){
+      err.textContent = e.message || "Ошибка регистрации";
+      toast(e.message, "err");
+    });
+  });
+});
+
+registerRoute("admin", function(){
+  var app = document.getElementById("app");
+  function renderUsers(users){
+    var html = '<h1>Панель администратора</h1>';
+    html += '<p class="subtitle">Управление пользователями системы.</p>';
+    html += '<table><thead><tr><th>ID</th><th>Email</th><th>Роль</th><th>Дата</th><th>Действие</th></tr></thead><tbody>';
+    users.forEach(function(u){
+      var isSelf = STATE.user && u.id === STATE.user.id;
+      html += '<tr>';
+      html += '<td>' + u.id + '</td>';
+      html += '<td>' + esc(u.email) + '</td>';
+      html += '<td><select data-uid="' + u.id + '" class="roleSel"' + (isSelf?' disabled':'') + '>'
+            + '<option value="user"' + (u.role==="user"?" selected":"") + '>user</option>'
+            + '<option value="admin"' + (u.role==="admin"?" selected":"") + '>admin</option>'
+            + '</select></td>';
+      html += '<td>' + esc(u.created || "—") + '</td>';
+      html += '<td><button class="btn danger small" data-del="' + u.id + '"' + (isSelf?' disabled':'') + '>Удалить</button></td>';
+      html += '</tr>';
+    });
+    html += '</tbody></table>';
+    app.innerHTML = html;
+    document.querySelectorAll(".roleSel").forEach(function(sel){
+      sel.addEventListener("change", function(){
+        var uid = sel.getAttribute("data-uid");
+        api("/api/admin/users/" + uid, {
+          method:"PATCH",
+          headers:{"Content-Type":"application/json"},
+          body: JSON.stringify({role: sel.value})
+        }).then(function(){ toast("Роль обновлена", "ok"); loadUsers(); })
+          .catch(function(e){ toast(e.message, "err"); loadUsers(); });
+      });
+    });
+    document.querySelectorAll("[data-del]").forEach(function(btn){
+      btn.addEventListener("click", function(){
+        var uid = btn.getAttribute("data-del");
+        if(!confirm("Удалить пользователя?")) return;
+        api("/api/admin/users/" + uid, {method:"DELETE"})
+          .then(function(){ toast("Пользователь удалён", "ok"); loadUsers(); })
+          .catch(function(e){ toast(e.message, "err"); });
+      });
+    });
+  }
+  function loadUsers(){
+    api("/api/admin/users").then(function(data){
+      renderUsers(data.users || []);
+    }).catch(function(e){
+      if(e.status === 403 || e.status === 401){ location.hash = "#home"; return; }
+      app.innerHTML = '<div class="empty">Ошибка: ' + esc(e.message) + '</div>';
+    });
+  }
+  loadUsers();
+});
+
+registerRoute("notfound", function(){
+  var app = document.getElementById("app");
+  app.innerHTML = '<div class="empty"><h1>404 — раздел не найден</h1>' +
+    '<p style="margin:14px 0">Запрашиваемая страница не существует.</p>' +
+    '<a href="#home" class="btn">Вернуться на главную</a></div>';
+});
+
+/* ---------- card bindings ---------- */
+function bindCardButtons(){
+  try{
+    document.querySelectorAll("[data-open]").forEach(function(b){
+      b.addEventListener("click", function(){
+        var id = parseInt(b.getAttribute("data-open"), 10);
+        var m = MUNICIPALITIES_BY_ID[id];
+        if(m) toast(m.emoji + " " + m.name + ": " + m.fact, "");
+      });
+    });
+    document.querySelectorAll("[data-fav]").forEach(function(b){
+      b.addEventListener("click", function(){
+        if(!STATE.user){ toast("Войдите, чтобы добавить в избранное", "err"); location.hash = "#login"; return; }
+        var id = parseInt(b.getAttribute("data-fav"), 10);
+        api("/api/favorites", {
+          method:"POST",
+          headers:{"Content-Type":"application/json"},
+          body: JSON.stringify({id: id})
+        }).then(function(){
+          toast("Добавлено в избранное", "ok");
+          return loadFavorites();
+        }).then(function(){ navigate(); })
+          .catch(function(e){ toast(e.message, "err"); });
+      });
+    });
+    document.querySelectorAll("[data-removefav]").forEach(function(b){
+      b.addEventListener("click", function(){
+        var id = parseInt(b.getAttribute("data-removefav"), 10);
+        api("/api/favorites/" + id, {method:"DELETE"}).then(function(){
+          toast("Удалено из избранного", "ok");
+          return loadFavorites();
+        }).then(function(){ navigate(); })
+          .catch(function(e){ toast(e.message, "err"); });
+      });
+    });
+  }catch(e){ console.error(e); }
+}
+
+/* ---------- auth state ---------- */
+function refreshMe(){
+  return api("/api/me").then(function(data){
+    STATE.user = data.user || null;
+    renderHeader();
+    return STATE.user;
+  }).catch(function(){
+    STATE.user = null;
+    renderHeader();
+    return null;
+  });
+}
+function loadFavorites(){
+  if(!STATE.user){ STATE.favorites = []; return Promise.resolve(); }
+  return api("/api/favorites").then(function(data){
+    STATE.favorites = data.items || [];
+  }).catch(function(){ STATE.favorites = []; });
+}
+
+/* ---------- init ---------- */
+window.addEventListener("hashchange", navigate);
+
+function boot(){
+  refreshMe().then(function(){
+    return loadFavorites();
+  }).then(function(){
+    if(!location.hash) location.hash = "#home";
+    navigate();
+  }).catch(function(e){
+    console.error(e);
+    renderHeader();
+    navigate();
+  });
+}
+
+if(document.readyState === "loading"){
+  document.addEventListener("DOMContentLoaded", boot);
+} else {
+  boot();
+}
+
 })();
 </script>
 </body>
-</html>
-"""
+</html>"""
 
+
+# ---------------------------------------------------------------------------
+# ROUTES — HTML
+# ---------------------------------------------------------------------------
 @app.route("/")
 def index():
-    return render_template_string(
+    # Generate fresh captcha for each page load
+    a, b = generate_captcha()
+    get_csrf_token()
+    html = render_template_string(
         INDEX_TEMPLATE,
-        csrf=csrf_token(),
-        captcha=make_captcha(),
+        csrf_token=session["_csrf"],
+        captcha_a=a,
+        captcha_b=b,
     )
+    return html
+
 
 @app.route("/health")
 def health():
     return jsonify({"ok": True})
 
-# ==================== API: auth ====================
-@app.post("/api/register")
+
+# ---------------------------------------------------------------------------
+# ROUTES — AUTH
+# ---------------------------------------------------------------------------
+@app.route("/api/register", methods=["POST"])
+@csrf_required
 def api_register():
-    if not check_csrf():
-        return jsonify({"error": "CSRF"}), 400
-    data = request.form if request.form else (request.json or {})
-    email = (data.get("email") or "").strip().lower()
-    pwd = data.get("password") or ""
-    pwd2 = data.get("password2") or ""
-    cap = data.get("captcha") or ""
+    if request.is_json:
+        data = request.get_json(silent=True) or {}
+    else:
+        data = request.form
 
-    if not valid_email(email):
+    email = (data.get("email") or "").strip().lower()
+    password = data.get("password") or ""
+    password2 = data.get("password2") or ""
+    captcha = data.get("captcha")
+
+    if not email or not EMAIL_RE.match(email):
         return jsonify({"error": "Некорректный email"}), 400
-    probs = password_problems(pwd)
-    if probs:
-        return jsonify({"error": "Пароль: " + ", ".join(probs)}), 400
-    if pwd != pwd2:
+    if not password or not password2:
+        return jsonify({"error": "Пароль обязателен"}), 400
+    if password != password2:
         return jsonify({"error": "Пароли не совпадают"}), 400
-    if not check_captcha(cap):
-        make_captcha()
-        return jsonify({"error": "Неверная капча"}), 400
+
+    pw_errors = validate_password(password)
+    if pw_errors:
+        return jsonify({"error": pw_errors[0], "details": pw_errors}), 400
+
+    if not check_captcha(captcha):
+        return jsonify({"error": "Неверный ответ капчи"}), 400
 
     db = get_db()
-    try:
-        db.execute("INSERT INTO users(email, pass_hash, role, created) VALUES(?,?,?,?)",
-                   (email, hash_password(pwd), "user", time.strftime("%Y-%m-%d")))
-        db.commit()
-    except sqlite3.IntegrityError:
-        return jsonify({"error": "Пользователь уже существует"}), 409
+    existing = db.execute("SELECT id FROM users WHERE email = ?", (email,)).fetchone()
+    if existing:
+        return jsonify({"error": "Пользователь с таким email уже существует"}), 409
 
-    session["user_id"] = db.execute("SELECT id FROM users WHERE email=?", (email,)).fetchone()["id"]
-    make_captcha()
-    return jsonify({"ok": True, "email": email, "role": "user"})
+    pw_hash = hash_password(password)
+    now = datetime.utcnow().isoformat()
+    cur = db.execute(
+        "INSERT INTO users (email, pass_hash, role, created) VALUES (?,?,?,?)",
+        (email, pw_hash, "user", now)
+    )
+    db.commit()
+    user_id = cur.lastrowid
+    session["user_id"] = user_id
+    session["email"] = email
+    session["role"] = "user"
+    # Rotate CSRF and captcha after successful registration
+    get_csrf_token()
+    generate_captcha()
+    return jsonify({"ok": True, "user": {"id": user_id, "email": email, "role": "user"}}), 201
 
-@app.post("/api/login")
+
+@app.route("/api/login", methods=["POST"])
+@csrf_required
 def api_login():
-    if not check_csrf():
-        return jsonify({"error": "CSRF"}), 400
-    data = request.form if request.form else (request.json or {})
-    email = (data.get("email") or "").strip().lower()
-    pwd = data.get("password") or ""
-    cap = data.get("captcha") or ""
+    if request.is_json:
+        data = request.get_json(silent=True) or {}
+    else:
+        data = request.form
 
-    if not valid_email(email):
-        return jsonify({"error": "Некорректный email"}), 400
+    email = (data.get("email") or "").strip().lower()
+    password = data.get("password") or ""
+    captcha = data.get("captcha")
+
+    if not email or not password:
+        return jsonify({"error": "Email и пароль обязательны"}), 400
+
+    # Rate limiting
+    allowed, remaining = check_rate_limit(email)
+    if not allowed:
+        return jsonify({
+            "error": "Слишком много попыток. Попробуйте через {} секунд".format(remaining),
+            "retry_after": remaining
+        }), 429
+
+    # Captcha check
+    if not check_captcha(captcha):
+        record_failed_attempt(email)
+        return jsonify({"error": "Неверный ответ капчи"}), 400
 
     db = get_db()
-    row = db.execute("SELECT count, until FROM login_attempts WHERE email=?", (email,)).fetchone()
-    if row and time.time() < row["until"]:
-        wait = int(row["until"] - time.time()) + 1
-        return jsonify({"error": f"Слишком много попыток. Подождите {wait} сек."}), 429
-
-    if not check_captcha(cap):
-        make_captcha()
-        return jsonify({"error": "Неверная капча"}), 400
-
-    user = db.execute("SELECT id, pass_hash, role FROM users WHERE email=?", (email,)).fetchone()
-    if not user or not check_password(pwd, user["pass_hash"]):
-        cnt = (row["count"] if row else 0) + 1
-        until = time.time() + 60 if cnt >= 5 else 0
-        if cnt >= 5: cnt = 0
-        db.execute("INSERT INTO login_attempts(email, count, until) VALUES(?,?,?) "
-                   "ON CONFLICT(email) DO UPDATE SET count=excluded.count, until=excluded.until",
-                   (email, cnt, until))
-        db.commit()
-        make_captcha()
+    user = db.execute("SELECT * FROM users WHERE email = ?", (email,)).fetchone()
+    if not user or not verify_password(password, user["pass_hash"]):
+        record_failed_attempt(email)
         return jsonify({"error": "Неверный email или пароль"}), 401
 
-    db.execute("DELETE FROM login_attempts WHERE email=?", (email,))
-    db.commit()
+    # Success
+    reset_attempts(email)
+    session.clear()
     session["user_id"] = user["id"]
-    make_captcha()
-    return jsonify({"ok": True, "email": email, "role": user["role"]})
+    session["email"] = user["email"]
+    session["role"] = user["role"]
+    get_csrf_token()
+    generate_captcha()
+    return jsonify({
+        "ok": True,
+        "user": {
+            "id": user["id"],
+            "email": user["email"],
+            "role": user["role"],
+        }
+    })
 
-@app.post("/api/logout")
+
+@app.route("/api/logout", methods=["POST"])
+@csrf_required
 def api_logout():
-    if not check_csrf():
-        return jsonify({"error": "CSRF"}), 400
     session.clear()
     return jsonify({"ok": True})
 
-@app.get("/api/me")
+
+@app.route("/api/me")
 def api_me():
-    uid = session.get("user_id")
-    if not uid:
-        return jsonify({"user": None})
-    row = get_db().execute("SELECT id, email, role FROM users WHERE id=?", (uid,)).fetchone()
-    return jsonify({"user": dict(row) if row else None})
+    if "user_id" not in session:
+        return jsonify({"user": None}), 200
+    db = get_db()
+    user = db.execute("SELECT id, email, role, created FROM users WHERE id = ?", (session["user_id"],)).fetchone()
+    if not user:
+        session.clear()
+        return jsonify({"user": None}), 200
+    return jsonify({"user": {
+        "id": user["id"],
+        "email": user["email"],
+        "role": user["role"],
+        "created": user["created"],
+    }})
 
-# ==================== API: favorites ====================
-@app.get("/api/favorites")
-@login_required
-def api_fav_list():
-    rows = get_db().execute("SELECT item_id FROM favorites WHERE user_id=?",
-                            (session["user_id"],)).fetchall()
-    return jsonify({"items": [r["item_id"] for r in rows]})
 
-@app.post("/api/favorites")
+# ---------------------------------------------------------------------------
+# ROUTES — MUNICIPALITIES
+# ---------------------------------------------------------------------------
+@app.route("/api/municipalities")
+def api_municipalities():
+    return jsonify({"municipalities": MUNICIPALITIES, "total": len(MUNICIPALITIES)})
+
+
+@app.route("/api/municipalities/<int:mid>")
+def api_municipality(mid):
+    m = MUNICIPALITIES_BY_ID.get(mid)
+    if not m:
+        return jsonify({"error": "not found"}), 404
+    return jsonify(m)
+
+
+# ---------------------------------------------------------------------------
+# ROUTES — QUIZ
+# ---------------------------------------------------------------------------
+@app.route("/api/quiz")
+def api_quiz():
+    sample = random.sample(MUNICIPALITIES, min(10, len(MUNICIPALITIES)))
+    questions = []
+    for item in sample:
+        others = [m for m in MUNICIPALITIES if m["id"] != item["id"]]
+        wrong = random.sample(others, 3)
+        options = [item] + wrong
+        random.shuffle(options)
+        questions.append({
+            "id": item["id"],
+            "fact": item["fact"],
+            "options": [{"id": o["id"], "name": o["name"]} for o in options],
+        })
+    return jsonify({"questions": questions, "total": len(questions)})
+
+
+@app.route("/api/quiz/check", methods=["POST"])
+@csrf_required
+def api_quiz_check():
+    data = request.get_json(silent=True) or {}
+    mid = data.get("id")
+    answer = data.get("answer")
+    if mid is None or answer is None:
+        return jsonify({"error": "id and answer required"}), 400
+    try:
+        mid = int(mid)
+        answer = int(answer)
+    except (ValueError, TypeError):
+        return jsonify({"error": "invalid id or answer"}), 400
+
+    m = MUNICIPALITIES_BY_ID.get(mid)
+    if not m:
+        return jsonify({"error": "not found"}), 404
+
+    correct = (answer == mid)
+    explanation = ("{} — {} ({}). {}".format(
+        m["name"], m["type"], m["center"], m["fact"]
+    ))
+    # Save quiz result for authenticated users
+    if "user_id" in session:
+        try:
+            db = get_db()
+            db.execute(
+                "INSERT INTO quiz_results (user_id, score, total, created) VALUES (?,?,?,?)",
+                (session["user_id"], 1 if correct else 0, 1, datetime.utcnow().isoformat())
+            )
+            db.commit()
+        except Exception:
+            pass
+
+    return jsonify({
+        "correct": correct,
+        "correct_id": mid,
+        "explanation": explanation,
+    })
+
+
+# ---------------------------------------------------------------------------
+# ROUTES — FAVORITES
+# ---------------------------------------------------------------------------
+@app.route("/api/favorites", methods=["GET"])
 @login_required
-def api_fav_add():
-    if not check_csrf():
-        return jsonify({"error": "CSRF"}), 400
-    data = request.form if request.form else (request.json or {})
-    item = data.get("id")
-    if not item:
+def api_favorites_get():
+    db = get_db()
+    rows = db.execute("SELECT item_id FROM favorites WHERE user_id = ? ORDER BY item_id", (session["user_id"],)).fetchall()
+    items = [r["item_id"] for r in rows]
+    return jsonify({"items": items})
+
+
+@app.route("/api/favorites", methods=["POST"])
+@login_required
+@csrf_required
+def api_favorites_add():
+    data = request.get_json(silent=True) or {}
+    item_id = data.get("id")
+    if item_id is None:
         return jsonify({"error": "id required"}), 400
+    try:
+        item_id = int(item_id)
+    except (ValueError, TypeError):
+        return jsonify({"error": "invalid id"}), 400
+    if item_id not in MUNICIPALITIES_BY_ID:
+        return jsonify({"error": "municipality not found"}), 404
     db = get_db()
-    db.execute("INSERT OR IGNORE INTO favorites(user_id, item_id) VALUES(?,?)",
-               (session["user_id"], item))
-    db.commit()
-    return jsonify({"ok": True})
+    try:
+        db.execute("INSERT OR IGNORE INTO favorites (user_id, item_id) VALUES (?,?)", (session["user_id"], item_id))
+        db.commit()
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+    return jsonify({"ok": True, "items": _get_fav_ids(session["user_id"])})
 
-@app.delete("/api/favorites/<item_id>")
+
+@app.route("/api/favorites/<int:item_id>", methods=["DELETE"])
 @login_required
-def api_fav_del(item_id):
-    if not check_csrf():
-        return jsonify({"error": "CSRF"}), 400
+@csrf_required
+def api_favorites_delete(item_id):
     db = get_db()
-    db.execute("DELETE FROM favorites WHERE user_id=? AND item_id=?",
-               (session["user_id"], item_id))
+    db.execute("DELETE FROM favorites WHERE user_id = ? AND item_id = ?", (session["user_id"], item_id))
     db.commit()
-    return jsonify({"ok": True})
+    return jsonify({"ok": True, "items": _get_fav_ids(session["user_id"])})
 
-# ==================== API: search ====================
-@app.get("/api/search")
-def api_search():
+
+def _get_fav_ids(user_id):
+    db = get_db()
+    rows = db.execute("SELECT item_id FROM favorites WHERE user_id = ? ORDER BY item_id", (user_id,)).fetchall()
+    return [r["item_id"] for r in rows]
+
+
+# ---------------------------------------------------------------------------
+# ROUTES — SEARCH
+# ---------------------------------------------------------------------------
+@app.route("/api/search", methods=["GET"])
+def api_search_get():
     q = (request.args.get("q") or "").strip().lower()
+    return _do_search(q)
+
+
+@app.route("/api/search", methods=["POST"])
+@csrf_required
+def api_search_post():
+    data = request.get_json(silent=True) or {}
+    q = (data.get("q") or request.form.get("q") or "").strip().lower()
+    return _do_search(q)
+
+
+def _do_search(q):
     if not q:
-        return jsonify({"results": []})
-    words = [w for w in re.split(r"\s+", q) if w]
-    res = [x for x in SEARCH_INDEX
-           if any(w in (x["title"] + " " + x["desc"] + " " + x["keywords"]).lower()
-                  for w in words)]
-    return jsonify({"results": res})
+        return jsonify({"results": [], "query": ""})
+    results = []
+    for m in MUNICIPALITIES:
+        haystack = (m["name"] + " " + m["fact"] + " " + m["center"] + " " + m["type"]).lower()
+        if q in haystack:
+            results.append(m)
+    return jsonify({"results": results, "query": q})
 
-# ==================== API: admin ====================
-@app.get("/api/admin/users")
-@admin_required
-def admin_users():
-    rows = get_db().execute("SELECT id, email, role, created FROM users ORDER BY id").fetchall()
-    return jsonify({"users": [dict(r) for r in rows]})
 
-@app.patch("/api/admin/users/<int:uid>")
+# ---------------------------------------------------------------------------
+# ROUTES — ADMIN
+# ---------------------------------------------------------------------------
+@app.route("/api/admin/users", methods=["GET"])
 @admin_required
-def admin_set_role(uid):
-    if not check_csrf():
-        return jsonify({"error": "CSRF"}), 400
-    data = request.form if request.form else (request.json or {})
+def api_admin_users():
+    db = get_db()
+    rows = db.execute("SELECT id, email, role, created FROM users ORDER BY id").fetchall()
+    users = [{"id": r["id"], "email": r["email"], "role": r["role"], "created": r["created"]} for r in rows]
+    return jsonify({"users": users, "total": len(users)})
+
+
+@app.route("/api/admin/users/<int:uid>", methods=["PATCH"])
+@admin_required
+@csrf_required
+def api_admin_user_patch(uid):
+    data = request.get_json(silent=True) or {}
     role = data.get("role")
     if role not in ("user", "admin"):
-        return jsonify({"error": "bad role"}), 400
+        return jsonify({"error": "role must be 'user' or 'admin'"}), 400
+    if uid == session.get("user_id") and role != "admin":
+        return jsonify({"error": "Нельзя понизить свою роль"}), 400
     db = get_db()
-    db.execute("UPDATE users SET role=? WHERE id=?", (role, uid))
+    user = db.execute("SELECT id FROM users WHERE id = ?", (uid,)).fetchone()
+    if not user:
+        return jsonify({"error": "not found"}), 404
+    db.execute("UPDATE users SET role = ? WHERE id = ?", (role, uid))
     db.commit()
-    return jsonify({"ok": True})
+    return jsonify({"ok": True, "user": {"id": uid, "role": role}})
 
-@app.delete("/api/admin/users/<int:uid>")
+
+@app.route("/api/admin/users/<int:uid>", methods=["DELETE"])
 @admin_required
-def admin_del_user(uid):
-    if not check_csrf():
-        return jsonify({"error": "CSRF"}), 400
+@csrf_required
+def api_admin_user_delete(uid):
     if uid == session.get("user_id"):
         return jsonify({"error": "Нельзя удалить себя"}), 400
     db = get_db()
-    db.execute("DELETE FROM users WHERE id=?", (uid,))
+    user = db.execute("SELECT id FROM users WHERE id = ?", (uid,)).fetchone()
+    if not user:
+        return jsonify({"error": "not found"}), 404
+    db.execute("DELETE FROM users WHERE id = ?", (uid,))
+    db.execute("DELETE FROM favorites WHERE user_id = ?", (uid,))
     db.commit()
     return jsonify({"ok": True})
 
-# ==================== 404 ====================
+
+# ---------------------------------------------------------------------------
+# ERROR HANDLERS
+# ---------------------------------------------------------------------------
 @app.errorhandler(404)
-def not_found(e):
+def not_found_handler(e):
     if request.path.startswith("/api/"):
         return jsonify({"error": "not found"}), 404
-    return render_template_string(
-        INDEX_TEMPLATE, csrf=csrf_token(), captcha=make_captcha()
-    ), 404
+    # HTML 404 page
+    html = """<!DOCTYPE html>
+<html lang="ru"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>404 — раздел не найден</title>
+<style>body{font-family:system-ui,sans-serif;background:#f4f6f8;color:#1f2937;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0}
+.box{background:#fff;padding:40px;border-radius:14px;box-shadow:0 4px 20px rgba(0,0,0,.07);text-align:center;max-width:460px}
+h1{color:#2868d7;margin:0 0 10px}a{color:#2868d7}</style></head>
+<body><div class="box"><h1>404 — раздел не найден</h1>
+<p>Запрашиваемая страница не существует.</p>
+<p><a href="/#home">Вернуться на главную</a></p></div></body></html>"""
+    return html, 404
 
+
+@app.errorhandler(500)
+def internal_error(e):
+    if request.path.startswith("/api/"):
+        return jsonify({"error": "internal server error"}), 500
+    return "500 — внутренняя ошибка сервера", 500
+
+
+# ---------------------------------------------------------------------------
+# MAIN
+# ---------------------------------------------------------------------------
 if __name__ == "__main__":
     init_db()
     app.run(host="127.0.0.1", port=5000, debug=False)
